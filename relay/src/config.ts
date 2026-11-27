@@ -90,7 +90,15 @@ export function resolveRelayLimits(overrides: Partial<RelayLimits> = {}): RelayL
   return limits;
 }
 
-export type CliConfig = { host: string; port: number; limits: RelayLimits };
+export type CliConfig = {
+  host: string;
+  port: number;
+  limits: RelayLimits;
+  /** 设置后启用 SQLite 会话索引；未设置时 relay 行为与上游一致。 */
+  storeFile?: string;
+  adminToken?: string;
+  adminOrigin?: string;
+};
 
 export function loadCliConfig(env: NodeJS.ProcessEnv = process.env): CliConfig {
   const rawPort = env.PI_REACH_RELAY_PORT;
@@ -108,5 +116,25 @@ export function loadCliConfig(env: NodeJS.ProcessEnv = process.env): CliConfig {
     const name = LIMIT_ENV[key];
     if (env[name] !== undefined) overrides[key] = envInteger(env, name, DEFAULT_RELAY_LIMITS[key]);
   }
-  return { host: "0.0.0.0", port, limits: resolveRelayLimits(overrides) };
+  return {
+    host: "0.0.0.0",
+    port,
+    limits: resolveRelayLimits(overrides),
+    ...storageConfig(env),
+  };
+}
+
+function storageConfig(env: NodeJS.ProcessEnv): Pick<CliConfig, "storeFile" | "adminToken" | "adminOrigin"> {
+  const file = env.PI_REACH_RELAY_DB?.trim() ?? "";
+  const token = env.PI_REACH_RELAY_ADMIN_TOKEN?.trim() ?? "";
+  const origin = env.PI_REACH_RELAY_ADMIN_ORIGIN?.trim() ?? "";
+  if (file !== "" && (file.includes("\u0000") || file.length > 4096)) throw new Error("PI_REACH_RELAY_DB must be a plain filesystem path");
+  if (token !== "" && token.length < 16) throw new Error("PI_REACH_RELAY_ADMIN_TOKEN must be at least 16 characters");
+  if (token !== "" && file === "") throw new Error("PI_REACH_RELAY_ADMIN_TOKEN requires PI_REACH_RELAY_DB");
+  if (origin !== "" && !/^https?:\/\/[^/\s]+$/.test(origin)) throw new Error("PI_REACH_RELAY_ADMIN_ORIGIN must be an http(s) origin");
+  return {
+    ...(file === "" ? {} : { storeFile: file }),
+    ...(token === "" ? {} : { adminToken: token }),
+    ...(origin === "" ? {} : { adminOrigin: origin }),
+  };
 }

@@ -4,10 +4,13 @@ import type { Duplex } from "node:stream";
 
 import WebSocket, { WebSocketServer, type RawData } from "ws";
 
+import { createAdminApi, type AdminApi } from "./admin-api.js";
 import { createChallenge, verifyAuth } from "./auth.js";
 import { DEFAULT_RELAY_PORT, resolveRelayLimits, type RelayLimits } from "./config.js";
 import { DiscoveryCapacityError } from "./discovery-budget.js";
 import { PeerRegistry, type Outbound } from "./registry.js";
+import { readSessionHint } from "./session-index.js";
+import type { RelayStore } from "./store.js";
 import { BoundedTransport, TransportPool } from "./transport.js";
 import { RELAY_VERSION } from "./version.js";
 import {
@@ -20,6 +23,7 @@ import {
   parseRoute,
   parseSubscription,
   type ParsedHello,
+  type RelayEndpointMetadata,
   WireError,
 } from "./wire.js";
 
@@ -28,7 +32,7 @@ const CLOSE_GOING_AWAY = 1001;
 const CLOSE_POLICY_VIOLATION = 1008;
 
 export type RelayLogEvent = {
-  event: "connection_rejected" | "connection_closed" | "authenticated" | "frame_dropped" | "route_dropped" | "pairing_result" | "transport_overflow";
+  event: "connection_rejected" | "connection_closed" | "authenticated" | "frame_dropped" | "route_dropped" | "pairing_result" | "transport_overflow" | "store_error";
   role?: "host" | "owner";
   outcome?: string;
 };
@@ -37,6 +41,11 @@ export type StartRelayOptions = {
   port?: number;
   limits?: Partial<RelayLimits>;
   logger?: (event: RelayLogEvent) => void;
+  /** 提供后启用会话索引持久化；缺省时路由行为完全不变。 */
+  store?: RelayStore;
+  /** 与 store 同时提供才启用只读管理 API。 */
+  adminToken?: string;
+  adminOrigin?: string;
 };
 export type RelayHandle = { port: number; close(): Promise<void> };
 
@@ -51,6 +60,14 @@ export async function startRelay(options: StartRelayOptions = {}): Promise<Relay
   const port = validatePort(options.port ?? DEFAULT_RELAY_PORT);
   const limits = resolveRelayLimits(options.limits);
   const logger = safeLogger(options.logger);
+  const store = options.store;
+  const admin = store === undefined || options.adminToken === undefined
+    ? undefined
+    : createAdminApi({
+      store,
+      token: options.adminToken,
+      ...(options.adminOrigin === undefined ? {} : { allowOrigin: options.adminOrigin }),
+    });
   const registry = new PeerRegistry(Date.now, limits);
   const transports = new TransportPool(limits);
   const budget = new ConnectionBudget(limits.maxConnections, limits.maxPendingAuth);
@@ -69,7 +86,7 @@ export async function startRelay(options: StartRelayOptions = {}): Promise<Relay
     { connectionsCheckingInterval: Math.min(limits.helloTimeoutMs, 1_000) },
     (request, response) => {
       clearHttpDeadline(request.socket);
-      handleHttp(request, response);
+      handleHttp(request, response, admin);
     },
   );
   server.headersTimeout = limits.helloTimeoutMs;
@@ -108,7 +125,7 @@ export async function startRelay(options: StartRelayOptions = {}): Promise<Relay
     try {
       wss.handleUpgrade(request, socket, head, (ws) => {
         socket.off("close", releaseIncompleteUpgrade);
-        const session = new PeerSession(ws, reservation, budget, registry, transports, limits, logger, () => sessions.delete(session));
+        const session = new PeerSession(ws, reservation, budget, registry, transports, limits, store, logger, () => sessions.delete(session));
         sessions.add(session);
         session.start();
       });
@@ -157,6 +174,7 @@ class PeerSession {
     private readonly registry: PeerRegistry,
     transports: TransportPool,
     private readonly limits: RelayLimits,
+    private readonly store: RelayStore | undefined,
     private readonly logger: (event: RelayLogEvent) => void,
     private readonly onClosed: () => void,
   ) {
@@ -247,6 +265,9 @@ class PeerSession {
     this.hello = undefined;
     this.nonce = undefined;
     this.state = "ready";
+    if (connection.role === "host" && hello.role === "host") {
+      this.observeEndpoint(connection.deviceId, connection.endpointId, hello.metadata);
+    }
     if (connection.role === "owner" && !this.transport.send(JSON.stringify({ type: "relay_info", version: RELAY_VERSION }))) {
       this.deactivate();
       return;
@@ -268,15 +289,21 @@ class PeerSession {
         const outcome = this.registry.resolvePairingCode(connection.ownerId, connection.connId, parseResolvePairingCode(value));
         this.logger({ event: "pairing_result", role: "owner", outcome });
       } else if (connection.role === "owner" && type === "route") {
-        const outcome = this.registry.routeFromOwner(connection.ownerId, connection.connId, parseRoute(value));
+        const route = parseRoute(value);
+        this.observeRoute(route);
+        const outcome = this.registry.routeFromOwner(connection.ownerId, connection.connId, route);
         if (outcome !== "delivered") this.logger({ event: "route_dropped", role: "owner", outcome });
       } else if (connection.role === "host" && type === "endpoint_update") {
-        this.registry.updateHost(connection.deviceId, connection.endpointId, connection.connId, parseEndpointUpdate(value, this.limits));
+        const update = parseEndpointUpdate(value, this.limits);
+        this.registry.updateHost(connection.deviceId, connection.endpointId, connection.connId, update);
+        this.observeEndpoint(connection.deviceId, connection.endpointId, update.metadata);
       } else if (connection.role === "host" && type === "pairing_offer") {
         const accepted = this.registry.publishPairingOffer(connection.deviceId, connection.endpointId, connection.connId, parsePairingOffer(value));
         if (!accepted) this.logger({ event: "frame_dropped", role: "host", outcome: "pairing_offer_rejected" });
       } else if (connection.role === "host" && type === "route") {
-        const outcome = this.registry.routeFromHost(connection.deviceId, connection.endpointId, connection.connId, parseRoute(value));
+        const route = parseRoute(value);
+        this.observeRoute(route);
+        const outcome = this.registry.routeFromHost(connection.deviceId, connection.endpointId, connection.connId, route);
         if (outcome !== "delivered") this.logger({ event: "route_dropped", role: "host", outcome });
       } else {
         this.logger({ event: "frame_dropped", role: connection.role, outcome: "direction" });
@@ -290,6 +317,42 @@ class PeerSession {
         outcome: discoveryCapacity ? "discovery_capacity" : exceededLimit ? "limit" : "invalid",
       });
       if (exceededLimit) this.closePolicyViolation();
+    }
+  }
+
+  private observeEndpoint(deviceId: string, endpointId: string, metadata: RelayEndpointMetadata | undefined): void {
+    const store = this.store;
+    if (store === undefined || metadata === undefined) return;
+    try {
+      store.recordEndpoint({
+        deviceId,
+        endpointId,
+        kind: typeof metadata.kind === "string" ? metadata.kind : null,
+        name: typeof metadata.name === "string" ? metadata.name : null,
+        cwd: typeof metadata.cwd === "string" ? metadata.cwd : null,
+        model: typeof metadata.model === "string" ? metadata.model : null,
+      }, Date.now());
+    } catch {
+      this.logger({ event: "store_error", role: "host", outcome: "endpoint" });
+    }
+  }
+
+  private observeRoute(route: ReturnType<typeof parseRoute>): void {
+    const store = this.store;
+    if (store === undefined || route.purpose !== "session") return;
+    try {
+      const hint = readSessionHint(route.ct, this.limits.maxFrameBytes);
+      if (hint === undefined) return;
+      store.recordSession({
+        sessionId: hint.sessionId,
+        deviceId: route.device_id,
+        endpointId: route.endpoint_id,
+        leafId: hint.leafId,
+        frameType: hint.frameType,
+        at: Date.now(),
+      });
+    } catch {
+      this.logger({ event: "store_error", outcome: "route" });
     }
   }
 
@@ -405,7 +468,8 @@ class ConnectionBudget {
   }
 }
 
-function handleHttp(request: IncomingMessage, response: ServerResponse): void {
+function handleHttp(request: IncomingMessage, response: ServerResponse, admin: AdminApi | undefined): void {
+  if (admin?.handle(request, response) === true) return;
   if ((request.method === "GET" || request.method === "HEAD") && pathname(request.url) === "/health") {
     response.writeHead(200, { "content-type": "text/plain; charset=utf-8", "content-length": "2" });
     response.end(request.method === "HEAD" ? undefined : "OK");
