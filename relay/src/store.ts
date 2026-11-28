@@ -55,6 +55,7 @@ export type RelayStore = {
   setPinned(sessionId: string, pinned: boolean, at: number): boolean;
   upsertUser(user: UserRecord, at: number): void;
   getUser(username: string): UserRecord | undefined;
+  listAuthUsers(): string[];
   createAuthSession(tokenHash: string, username: string, createdAt: number, expiresAt: number): void;
   resolveAuthSession(tokenHash: string, now: number): { username: string } | undefined;
   deleteAuthSession(tokenHash: string): void;
@@ -202,6 +203,7 @@ export function openRelayStore(file: string, options: OpenStoreOptions = {}): Re
     ON CONFLICT (username) DO UPDATE SET salt = excluded.salt, hash = excluded.hash, totp_secret = excluded.totp_secret
   `);
   const selectUser = db.prepare("SELECT username, salt, hash, totp_secret FROM users WHERE username = ?");
+  const selectAuthUsers = db.prepare("SELECT username FROM users ORDER BY created_at ASC LIMIT 1");
   const insertAuthSession = db.prepare("INSERT INTO auth_sessions (token_hash, username, created_at, expires_at) VALUES (?, ?, ?, ?)");
   const selectAuthSession = db.prepare("SELECT username, expires_at FROM auth_sessions WHERE token_hash = ?");
   const deleteAuthSessionRow = db.prepare("DELETE FROM auth_sessions WHERE token_hash = ?");
@@ -294,6 +296,10 @@ export function openRelayStore(file: string, options: OpenStoreOptions = {}): Re
       const row = selectUser.get(username) as { username: string; salt: string; hash: string; totp_secret: string } | undefined;
       if (row === undefined) return undefined;
       return { username: row.username, salt: row.salt, hash: row.hash, totpSecret: row.totp_secret };
+    },
+
+    listAuthUsers() {
+      return (selectAuthUsers.all() as Array<{ username: string }>).map((row) => row.username);
     },
 
     createAuthSession(tokenHash, username, createdAt, expiresAt) {

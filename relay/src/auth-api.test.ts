@@ -4,7 +4,7 @@ import { join } from "node:path";
 
 import { afterEach, describe, expect, it } from "vitest";
 
-import { bootstrapAccount, canonicalOwnerId, hashPassword, verifyPassword } from "./auth-api.js";
+import { bootstrapAccount, canonicalOwnerId, hashPassword, issueQuickToken, verifyPassword, verifyQuickToken } from "./auth-api.js";
 import { startRelay, type RelayHandle } from "./server.js";
 import { openRelayStore, type RelayStore } from "./store.js";
 import { decodeBase32, generateTotpSecret, otpauthUrl, totpCode, verifyTotp } from "./totp.js";
@@ -132,5 +132,16 @@ describe("owner id canonicalization", () => {
     expect(canonicalOwnerId("nope")).toBeUndefined();
     expect(canonicalOwnerId(Buffer.alloc(16).toString("base64"))).toBeUndefined();
     expect(canonicalOwnerId("")).toBeUndefined();
+  });
+});
+
+describe("quick login ticket", () => {
+  it("verifies a fresh ticket and rejects expired or tampered ones", () => {
+    const now = 1_800_000_000_000;
+    const ticket = issueQuickToken("secret-value", 60_000, now);
+    expect(verifyQuickToken("secret-value", ticket, now)).toBe(true);
+    expect(verifyQuickToken("secret-value", ticket, now + 61_000)).toBe(false);
+    expect(verifyQuickToken("other-secret", ticket, now)).toBe(false);
+    expect(verifyQuickToken("secret-value", `${now + 60_000}.deadbeef`, now)).toBe(false);
   });
 });

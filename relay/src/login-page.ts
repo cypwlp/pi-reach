@@ -22,6 +22,10 @@ p { color: #9aa3b2; font-size: 13px; margin: 0 0 16px }
 label { display: block; font-size: 12.5px; color: #8e97a6; margin: 12px 0 5px }
 input { width: 100%; padding: 11px 12px; border-radius: 10px; border: 1px solid #2a2f3a; background: #161a21; color: inherit; font: inherit }
 input:focus { outline: 2px solid #3b6ea8; outline-offset: 1px }
+.field { display: flex; gap: 6px; align-items: stretch }
+.field input { flex: 1 1 auto; min-width: 0 }
+button.ghost { width: auto; margin: 0; padding: 0 10px; border-radius: 10px; border: 1px solid #2a2f3a; background: #1d2330; font-size: 13px }
+button.ghost:hover { background: #242c3b }
 button { width: 100%; margin-top: 18px; padding: 12px; border-radius: 10px; border: 1px solid #3b6ea8; background: #1b3350; color: inherit; font: inherit; cursor: pointer }
 button:disabled { opacity: .6 }
 .msg { margin-top: 12px; font-size: 13px; min-height: 20px }
@@ -37,7 +41,11 @@ button:disabled { opacity: .6 }
   <label for="u">账号</label>
   <input id="u" name="username" autocomplete="username" autocapitalize="none" required>
   <label for="p">密码</label>
-  <input id="p" name="password" type="password" autocomplete="current-password" required>
+  <div class="field">
+    <input id="p" name="password" type="password" autocomplete="current-password" required>
+    <button type="button" id="reveal" class="ghost">显示</button>
+    <button type="button" id="paste" class="ghost">粘贴</button>
+  </div>
   <label for="t">验证码（已启用 TOTP 时填写，否则留空）</label>
   <input id="totp" name="totp" inputmode="numeric" autocomplete="one-time-code" maxlength="6" placeholder="可留空">
   <button id="go" type="submit">登录</button>
@@ -135,6 +143,30 @@ button:disabled { opacity: .6 }
     });
   }
 
+  // 微信/XWEB 等内建浏览器禁止在 type=password 上长按粘贴；
+  // 切成 text 后就能正常粘贴，粘贴完可以再切回隐藏。
+  document.getElementById("reveal").addEventListener("click", function () {
+    var input = document.getElementById("p");
+    var showing = input.type === "text";
+    input.type = showing ? "password" : "text";
+    this.textContent = showing ? "显示" : "隐藏";
+  });
+  document.getElementById("paste").addEventListener("click", function () {
+    var input = document.getElementById("p");
+    var fail = function () {
+      input.type = "text";
+      setMsg("已切換為明文：請長按密碼框粘貼，貼完可按「隱藏」。", "");
+      input.focus();
+    };
+    if (!navigator.clipboard || !navigator.clipboard.readText) { fail(); return; }
+    navigator.clipboard.readText().then(function (text) {
+      if (!text) { fail(); return; }
+      input.type = "text";
+      input.value = text.trim();
+      setMsg("已粘貼（內容顯示中，記得按「隱藏」）。", "ok");
+    }).catch(fail);
+  });
+
   form.addEventListener("submit", function (event) {
     event.preventDefault();
     button.disabled = true;
@@ -177,6 +209,131 @@ button:disabled { opacity: .6 }
       button.disabled = false;
     });
   });
+})();
+</script>
+</body>
+</html>`;
+}
+
+/**
+ * 一键登录页（/quick?k=<ticket>）：不需要输入任何东西。
+ * 票据有效期内打开即完成登录 + 授权 + 跳转，适合内建浏览器无法粘贴/弹窗的场景。
+ */
+export function renderQuick(): string {
+  return `<!doctype html>
+<html lang="zh">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Pi Reach · 一键登录</title>
+<style>
+:root { color-scheme: dark }
+body { margin: 0; min-height: 100vh; display: flex; align-items: center; justify-content: center; background: #0f1115; color: #e6e8ee; font: 15px/1.6 system-ui, -apple-system, "Segoe UI", sans-serif; padding: 24px }
+.box { max-width: 320px; text-align: center }
+h1 { font-size: 17px; margin: 0 0 10px }
+p { color: #9aa3b2; font-size: 13px; margin: 0 }
+.err { color: #ef6b6b }
+.ok { color: #46c07a }
+</style>
+</head>
+<body>
+<div class="box">
+  <h1>Pi Reach</h1>
+  <p id="m">正在登录…</p>
+</div>
+<script>
+(function () {
+  var message = document.getElementById("m");
+  function set(text, cls) { message.textContent = text; message.className = cls || ""; }
+  function b64(bytes) {
+    var out = "";
+    for (var i = 0; i < bytes.length; i++) out += String.fromCharCode(bytes[i]);
+    return btoa(out);
+  }
+  function toB64Url(bytes) { return b64(bytes).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, ""); }
+  function toStd(value) {
+    var s = String(value).replace(/-/g, "+").replace(/_/g, "/");
+    return s + "=".repeat((4 - (s.length % 4)) % 4);
+  }
+  function openDb() {
+    return new Promise(function (resolve, reject) {
+      var req = indexedDB.open("pi-reach");
+      req.onupgradeneeded = function () {
+        var db = req.result;
+        if (!db.objectStoreNames.contains("identities")) db.createObjectStore("identities", { keyPath: "id" }).createIndex("publicKey", "publicKey");
+        if (!db.objectStoreNames.contains("devices")) {
+          var devices = db.createObjectStore("devices", { keyPath: "id" });
+          devices.createIndex("deviceId", "deviceId");
+          devices.createIndex("relayUrl", "relayUrl");
+          devices.createIndex("pairedAt", "pairedAt");
+        }
+        if (!db.objectStoreNames.contains("settings")) db.createObjectStore("settings", { keyPath: "key" });
+      };
+      req.onsuccess = function () { resolve(req.result); };
+      req.onerror = function () { reject(req.error || new Error("db")); };
+    });
+  }
+  function getAll(db, store) {
+    return new Promise(function (resolve, reject) {
+      var tx = db.transaction(store, "readonly");
+      var req = tx.objectStore(store).getAll();
+      req.onsuccess = function () { resolve(req.result || []); };
+      req.onerror = function () { reject(req.error); };
+    });
+  }
+  function putAll(db, store, records) {
+    return new Promise(function (resolve, reject) {
+      var tx = db.transaction(store, "readwrite");
+      var os = tx.objectStore(store);
+      records.forEach(function (r) { os.put(r); });
+      tx.oncomplete = function () { resolve(); };
+      tx.onerror = function () { reject(tx.error); };
+    });
+  }
+  function ensureIdentity(db) {
+    return getAll(db, "identities").then(function (rows) {
+      for (var i = 0; i < rows.length; i++) {
+        if (rows[i] && rows[i].id === "owner" && rows[i].publicKey && rows[i].secretKey) return rows[i];
+      }
+      if (!crypto.subtle) throw new Error("此浏览器不支持 WebCrypto Ed25519");
+      return crypto.subtle.generateKey({ name: "Ed25519" }, true, ["sign", "verify"]).then(function (pair) {
+        return Promise.all([crypto.subtle.exportKey("pkcs8", pair.privateKey), crypto.subtle.exportKey("raw", pair.publicKey)]).then(function (keys) {
+          var record = { id: "owner", publicKey: toB64Url(new Uint8Array(keys[1])), secretKey: toB64Url(new Uint8Array(keys[0]).slice(-32)), createdAt: Date.now() };
+          return putAll(db, "identities", [record]).then(function () { return record; });
+        });
+      });
+    });
+  }
+
+  var match = /[?&]k=([^&]+)/.exec(location.search || "");
+  if (!match) { set("链接缺少票据，请重新生成。", "err"); return; }
+  var ticket = decodeURIComponent(match[1]).replace(/\s+/g, "+");
+  var db = null;
+
+  openDb().then(function (opened) { db = opened; return ensureIdentity(db); })
+    .then(function (identity) {
+      return fetch("/api/auth/quick", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ token: ticket, ownerId: toStd(identity.publicKey) }),
+      }).then(function (r) { return r.json().then(function (body) { return { status: r.status, body: body }; }); });
+    })
+    .then(function (result) {
+      if (result.status !== 200) throw new Error(result.body && result.body.error === "invalid_ticket" ? "票据过期或无效，请重新生成" : "登录失败（" + result.status + "）");
+      var devices = result.body.devices || [];
+      var now = new Date().toISOString();
+      return putAll(db, "devices", devices.map(function (deviceId) {
+        return { id: encodeURIComponent(deviceId), deviceId: deviceId, relayUrl: "wss://pr-relay.cypilu.cloud:8443", pairedAt: now };
+      })).then(function () {
+        db.close();
+        set("登录成功，正在进入…", "ok");
+        location.href = "/app";
+      });
+    })
+    .catch(function (error) {
+      if (db) { try { db.close(); } catch (e) {} }
+      set(error.message || "登录失败", "err");
+    });
 })();
 </script>
 </body>

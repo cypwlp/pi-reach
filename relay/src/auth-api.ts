@@ -1,4 +1,4 @@
-import { createHash, randomBytes, scryptSync, timingSafeEqual } from "node:crypto";
+import { createHash, createHmac, randomBytes, scryptSync, timingSafeEqual } from "node:crypto";
 import type { IncomingMessage, ServerResponse } from "node:http";
 
 import { generateTotpSecret, otpauthUrl, verifyTotp } from "./totp.js";
@@ -45,6 +45,35 @@ export function createAuthApi(config: AuthApiConfig): AuthApi {
         const token = readCookie(request, AUTH_COOKIE);
         if (token !== undefined) config.store.deleteAuthSession(hashToken(token));
         respond(response, 200, { ok: true }, { "set-cookie": clearCookie() });
+        return true;
+      }
+
+      if (path === "/api/auth/quick") {
+        if (request.method !== "POST") { respond(response, 405, { error: "method_not_allowed" }); return true; }
+        void readJson(request).then((body) => {
+          const record = body !== null && typeof body === "object" ? body as Record<string, unknown> : {};
+          const token = typeof record.token === "string" ? record.token : "";
+          const canonicalOwner = canonicalOwnerId(typeof record.ownerId === "string" ? record.ownerId : "");
+          if (canonicalOwner === undefined || token === "") { respond(response, 400, { error: "invalid_request" }); return; }
+          const user = config.store.listAuthUsers()[0];
+          const secret = (process.env.PI_REACH_QUICK_SECRET ?? "").trim();
+          if (user === undefined || secret === "" || !verifyQuickToken(secret, token, now())) {
+            respond(response, 401, { error: "invalid_ticket" });
+            return;
+          }
+          const issuedAt = now();
+          const sessionToken = randomBytes(32).toString("hex");
+          config.store.createAuthSession(hashToken(sessionToken), user, issuedAt, issuedAt + AUTH_TTL_MS);
+          config.store.purgeAuthSessions(issuedAt);
+          const devices = config.store.listDeviceIds();
+          for (const deviceId of devices) {
+            config.store.addGrant(deviceId, canonicalOwner, issuedAt);
+            config.grantOwner(deviceId, canonicalOwner);
+          }
+          respond(response, 200, { ok: true, username: user, devices }, {
+            "set-cookie": `${AUTH_COOKIE}=${sessionToken}; Path=/; Max-Age=${Math.floor(AUTH_TTL_MS / 1000)}; HttpOnly; Secure; SameSite=Lax`,
+          });
+        }).catch(() => respond(response, 400, { error: "invalid_body" }));
         return true;
       }
 
@@ -150,6 +179,26 @@ export function canonicalOwnerId(raw: string): string | undefined {
   if (bytes.length !== 32) return undefined;
   const canonical = bytes.toString("base64");
   return canonical === padded ? canonical : undefined;
+}
+
+/** 短期票据：`<expMs>.<hmac>`，用于「一键登录」链接，不需要数据库。 */
+export function issueQuickToken(secret: string, ttlMs: number, nowMs: number = Date.now()): string {
+  const exp = nowMs + ttlMs;
+  return `${exp}.${signQuick(secret, exp)}`;
+}
+
+export function verifyQuickToken(secret: string, token: string, nowMs: number = Date.now()): boolean {
+  const [expRaw, signature] = token.split(".");
+  if (expRaw === undefined || signature === undefined || !/^\d{10,16}$/.test(expRaw)) return false;
+  const exp = Number(expRaw);
+  if (!Number.isSafeInteger(exp) || exp <= nowMs) return false;
+  const expected = Buffer.from(signQuick(secret, exp), "utf8");
+  const actual = Buffer.from(signature, "utf8");
+  return actual.length === expected.length && timingSafeEqual(actual, expected);
+}
+
+function signQuick(secret: string, exp: number): string {
+  return createHmac("sha256", secret).update(`quick:${exp}`).digest("hex");
 }
 
 export function hashPassword(password: string, salt: string): string {

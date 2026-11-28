@@ -9,7 +9,7 @@ import { createAuthApi, type AuthApi } from "./auth-api.js";
 import { createChallenge, verifyAuth } from "./auth.js";
 import { DEFAULT_RELAY_PORT, resolveRelayLimits, type RelayLimits } from "./config.js";
 import { renderDashboard } from "./dashboard.js";
-import { renderLogin } from "./login-page.js";
+import { renderLogin, renderQuick } from "./login-page.js";
 import { DiscoveryCapacityError } from "./discovery-budget.js";
 import { PeerRegistry, type Outbound } from "./registry.js";
 import { readSessionHint } from "./session-index.js";
@@ -516,8 +516,8 @@ class ConnectionBudget {
 function handleHttp(request: IncomingMessage, response: ServerResponse, admin: AdminApi | undefined, auth: AuthApi | undefined): void {
   // 登录相关接口必须先于管理 API：它们自带会话 Cookie 校验，不依赖 Bearer token。
   if (auth?.handle(request, response) === true) return;
-  if (request.method === "GET" && pathname(request.url) === "/login") {
-    const page = renderLogin();
+  if (request.method === "GET" && (pathname(request.url) === "/login" || pathname(request.url) === "/quick")) {
+    const page = pathname(request.url) === "/quick" ? renderQuick() : renderLogin();
     response.writeHead(200, {
       "content-type": "text/html; charset=utf-8",
       "content-length": String(Buffer.byteLength(page)),
