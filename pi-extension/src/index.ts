@@ -167,6 +167,26 @@ function updateEndpoint(expectedRelay?: RelayClient): Promise<boolean> {
   return operation.then(() => sent);
 }
 
+/**
+ * 向 Relay 宣告当前会话 ID，使会话索引不依赖浏览器是否在线。
+ * 老 Relay 会丢弃未知控制帧，因此无需探测版本；发送失败交给重连后的再次宣告。
+ */
+function announceSession(expectedRelay?: RelayClient): boolean {
+  const relay = expectedRelay ?? relayLifecycle.relay;
+  const manager = currentSessionManager;
+  if (manager === null || !relay?.isOpen() || !relayLifecycle.isCurrent(relay)) return false;
+  try {
+    return relay.sendControl({
+      type: "session_announce",
+      endpoint_id: endpointIdentity.endpointId,
+      runtime_instance_id: endpointIdentity.runtimeInstanceId,
+      session_id: manager.getSessionId(),
+    });
+  } catch {
+    return false;
+  }
+}
+
 function publishPairingOffer(code: string, expiresAt: number, expectedRelay?: RelayClient): boolean {
   const invite = qrSession.getActiveInvite();
   const relay = expectedRelay ?? relayLifecycle.relay;
@@ -240,7 +260,8 @@ const relayLifecycle = new RelayLifecycle({
   onConnected: (client, ctx) => {
     installRouteListener(client);
     republishPairingOffer(client);
-    if (!ctx) void updateEndpoint(client);
+    // 先同步 endpoint 元数据再宣告会话，保证索引能带上 cwd/name/model。
+    if (!ctx) void updateEndpoint(client).then(() => { announceSession(client); });
   },
   onDisconnected: () => {
     for (const ownerId of [...activeOwners.keys()]) detachOwner(ownerId);
@@ -567,7 +588,7 @@ const extension: ExtensionFactory = (api): void => {
       emitRuntimeEvent("session-changed", { endpoint_id: endpointIdentity.endpointId, runtime_instance_id: endpointIdentity.runtimeInstanceId, session_id: manager.getSessionId(), leaf_id: manager.getLeafId() ?? null });
       emitRuntimeReady(ctx);
       if (!sessionNewBridge.isRunning()) finishSessionReplacement();
-      void updateEndpoint();
+      void updateEndpoint().then(() => { announceSession(); });
     }
     try { currentThinking = pi.getThinkingLevel() as string | undefined; } catch { /* optional SDK capability */ }
     if (relayLifecycle.state === "idle") void start(ctx).catch((error: unknown) => {

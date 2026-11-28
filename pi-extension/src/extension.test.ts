@@ -436,9 +436,14 @@ describe("Pi Reach endpoint extension", () => {
     (extension as ExtensionFactory)(currentPi);
     currentPi.handlers.get("session_start")!({ reason: "new", previousSessionFile: oldManager.getSessionFile() }, currentContext);
 
-    await vi.waitFor(() => expect(relay.sendControl).toHaveBeenLastCalledWith(expect.objectContaining({
+    await vi.waitFor(() => expect(relay.sendControl).toHaveBeenCalledWith(expect.objectContaining({
       type: "endpoint_update",
       metadata: expect.objectContaining({ name: "Untitled session" }),
+    })));
+    // 新会话除了刷新 metadata，还必须向 Relay 宣告 session_id（会话索引依赖它）。
+    await vi.waitFor(() => expect(relay.sendControl).toHaveBeenCalledWith(expect.objectContaining({
+      type: "session_announce",
+      session_id: currentManager.getSessionId(),
     })));
     expect(relays).toHaveLength(1);
 
