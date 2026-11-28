@@ -21,9 +21,11 @@ import {
   parsePairingOffer,
   parseResolvePairingCode,
   parseRoute,
+  parseSessionAnnounce,
   parseSubscription,
   type ParsedHello,
   type RelayEndpointMetadata,
+  type SessionAnnounce,
   WireError,
 } from "./wire.js";
 
@@ -267,6 +269,9 @@ class PeerSession {
     this.state = "ready";
     if (connection.role === "host" && hello.role === "host") {
       this.observeEndpoint(connection.deviceId, connection.endpointId, hello.metadata);
+      // 主动询问当前会话：host 可能在此前已经启动过会话，而 session_announce 只会在
+      // endpoint_update 成功后才发送。老 Extension 不认识该控制帧，会直接忽略。
+      this.transport.send(JSON.stringify({ type: "session_query" }));
     }
     if (connection.role === "owner" && !this.transport.send(JSON.stringify({ type: "relay_info", version: RELAY_VERSION }))) {
       this.deactivate();
@@ -300,6 +305,13 @@ class PeerSession {
       } else if (connection.role === "host" && type === "pairing_offer") {
         const accepted = this.registry.publishPairingOffer(connection.deviceId, connection.endpointId, connection.connId, parsePairingOffer(value));
         if (!accepted) this.logger({ event: "frame_dropped", role: "host", outcome: "pairing_offer_rejected" });
+      } else if (connection.role === "host" && type === "session_announce") {
+        const announce = parseSessionAnnounce(value);
+        if (announce.endpointId !== connection.endpointId) {
+          this.logger({ event: "frame_dropped", role: "host", outcome: "session_announce_endpoint_mismatch" });
+        } else {
+          this.observeSessionAnnounce(connection.deviceId, announce);
+        }
       } else if (connection.role === "host" && type === "route") {
         const route = parseRoute(value);
         this.observeRoute(route);
@@ -317,6 +329,23 @@ class PeerSession {
         outcome: discoveryCapacity ? "discovery_capacity" : exceededLimit ? "limit" : "invalid",
       });
       if (exceededLimit) this.closePolicyViolation();
+    }
+  }
+
+  private observeSessionAnnounce(deviceId: string, announce: SessionAnnounce): void {
+    const store = this.store;
+    if (store === undefined) return;
+    try {
+      store.recordSession({
+        sessionId: announce.sessionId,
+        deviceId,
+        endpointId: announce.endpointId,
+        leafId: announce.leafId ?? null,
+        frameType: "session_announce",
+        at: Date.now(),
+      });
+    } catch {
+      this.logger({ event: "store_error", outcome: "announce" });
     }
   }
 

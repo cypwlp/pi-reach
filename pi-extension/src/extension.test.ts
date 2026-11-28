@@ -58,6 +58,13 @@ function readyFrame(relay: MockRelay) {
   return ready;
 }
 
+/** 只看 endpoint_update，忽略同一次 flush 紧跟的 session_announce。 */
+function endpointUpdateFrames(relay: MockRelay): Array<{ authorized_owner_ids?: string[] }> {
+  return relay.sendControl.mock.calls
+    .map(([frame]) => frame as { type?: string; authorized_owner_ids?: string[] })
+    .filter((frame) => frame.type === "endpoint_update");
+}
+
 vi.mock("./transport/relay_client.js", async (importOriginal) => ({
   ...(await importOriginal<typeof import("./transport/relay_client.js")>()),
   RelayClient: MockRelay,
@@ -379,7 +386,7 @@ describe("Pi Reach endpoint extension", () => {
 
     manager.appendSessionInfo("  Renamed session  ");
     pi.handlers.get("session_info_changed")!({ name: "Renamed session" });
-    await vi.waitFor(() => expect(relay.sendControl).toHaveBeenLastCalledWith(expect.objectContaining({
+    await vi.waitFor(() => expect(relay.sendControl).toHaveBeenCalledWith(expect.objectContaining({
       type: "endpoint_update",
       metadata: expect.objectContaining({ name: "Renamed session" }),
     })));
@@ -387,7 +394,7 @@ describe("Pi Reach endpoint extension", () => {
     relay.sendControl.mockClear();
     manager.appendSessionInfo("");
     pi.handlers.get("session_info_changed")!({ name: undefined });
-    await vi.waitFor(() => expect(relay.sendControl).toHaveBeenLastCalledWith(expect.objectContaining({
+    await vi.waitFor(() => expect(relay.sendControl).toHaveBeenCalledWith(expect.objectContaining({
       type: "endpoint_update",
       metadata: expect.objectContaining({ name: "Untitled session" }),
     })));
@@ -653,8 +660,8 @@ describe("Pi Reach endpoint extension", () => {
     expect(relay.sendControl).not.toHaveBeenCalled();
 
     resolveStaleSnapshot([{ name: "owner-a", remote_epk: ownerA, paired_at: "now" }]);
-    await vi.waitFor(() => expect(relay.sendControl).toHaveBeenCalledTimes(2));
-    expect(relay.sendControl.mock.calls.map(([frame]) => (frame as { authorized_owner_ids: string[] }).authorized_owner_ids)).toEqual([
+    await vi.waitFor(() => expect(endpointUpdateFrames(relay)).toHaveLength(2));
+    expect(endpointUpdateFrames(relay).map((frame) => frame.authorized_owner_ids)).toEqual([
       [ownerA],
       [ownerB],
     ]);
@@ -955,7 +962,7 @@ describe("Pi Reach endpoint extension", () => {
     expect(pairingTokenState.released).toBe(true);
     expect(pairingTokenState.completion).toBeNull();
     expect(relay.send).not.toHaveBeenCalled();
-    expect(relay.sendControl).toHaveBeenLastCalledWith(expect.objectContaining({
+    expect(relay.sendControl).toHaveBeenCalledWith(expect.objectContaining({
       type: "endpoint_update",
       authorized_owner_ids: [],
     }));
@@ -1428,4 +1435,21 @@ describe("Pi Reach endpoint extension", () => {
       type: "action_error", in_reply_to: "new-1", action: "session_new", error: "session replacement dispatch timed out",
     });
   });
+  test("answers Relay session_query with session_announce", async () => {
+    const pi = makePi();
+    (extension as ExtensionFactory)(pi);
+    const manager = { getSessionId: () => "session-query", getBranch: () => [], getCwd: () => "/workspace", appendCustomEntry: vi.fn(), getLeafId: () => "session-query" };
+    pi.handlers.get("session_start")?.({}, { ...ctx(), sessionManager: manager });
+    await _connectForTest(ctx());
+    const relay = relays.at(-1)!;
+    relay.sendControl.mockClear();
+
+    relay.emit("message", JSON.stringify({ type: "session_query" }));
+
+    await vi.waitFor(() => expect(relay.sendControl).toHaveBeenCalledWith(expect.objectContaining({
+      type: "session_announce",
+      session_id: "session-query",
+    })));
+  });
+
 });

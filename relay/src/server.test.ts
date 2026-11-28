@@ -122,7 +122,8 @@ describe("startRelay", () => {
     host.on("message", (raw: RawData) => hostFrames.push(JSON.parse(raw.toString()) as { type: string }));
     await authenticateHost(host, keyPair(), identity.id, { kind: "interactive" });
     await vi.waitFor(() => expect(events).toContainEqual({ event: "authenticated", role: "host" }));
-    expect(hostFrames.map((frame) => frame.type)).toEqual(["challenge"]);
+    // Host 会额外收到一次 session_query（用于索取当前会话 ID）；relay_info 仍然只给 Owner。
+    expect(hostFrames.map((frame) => frame.type)).toEqual(["challenge", "session_query"]);
 
     const rejected = await connect(relay.port);
     const rejectedFrames: Array<{ type: string }> = [];

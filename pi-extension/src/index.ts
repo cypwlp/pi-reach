@@ -161,6 +161,8 @@ function updateEndpoint(expectedRelay?: RelayClient): Promise<boolean> {
         metadata: endpointMetadata(),
         authorized_owner_ids: authorized,
       });
+      // 同一次 flush 内紧跟宣告：relay 按顺序处理，保证索引能读到刚写入的 endpoint 元数据。
+      if (sent) announceSession(relay);
     } catch { /* reconnect owns recovery */ }
   });
   endpointUpdateQueue = operation.then(() => undefined, () => undefined);
@@ -260,8 +262,7 @@ const relayLifecycle = new RelayLifecycle({
   onConnected: (client, ctx) => {
     installRouteListener(client);
     republishPairingOffer(client);
-    // 先同步 endpoint 元数据再宣告会话，保证索引能带上 cwd/name/model。
-    if (!ctx) void updateEndpoint(client).then(() => { announceSession(client); });
+    if (!ctx) void updateEndpoint(client);
   },
   onDisconnected: () => {
     for (const ownerId of [...activeOwners.keys()]) detachOwner(ownerId);
@@ -394,7 +395,7 @@ function attachOwner(relayClient: RelayClient, ownerId: string): OwnerBinding | 
 }
 
 function installRouteListener(relayClient: RelayClient): () => void {
-  return installOwnerRouter(relayClient, {
+  const detachOwners = installOwnerRouter(relayClient, {
     isCurrent: (candidate) => relayLifecycle.isCurrent(candidate),
     routeIdentity,
     hasOwner: (ownerId) => activeOwners.has(ownerId),
@@ -403,6 +404,19 @@ function installRouteListener(relayClient: RelayClient): () => void {
     routeClientFrame,
     handlePairRequest: (relay, ownerId, frame) => pairingCoordinator.handle(relay, ownerId, frame),
   });
+  // Relay 在 host 注册后主动询问当前会话：此时会话可能早于连线就已启动，
+  // 只靠 endpoint_update 的时机无法保证被宣告。
+  const onControl = (line: string): void => {
+    try {
+      const frame = JSON.parse(line) as { type?: unknown };
+      if (frame?.type === "session_query") announceSession(relayClient);
+    } catch { /* ignore malformed control frames */ }
+  };
+  relayClient.on("message", onControl);
+  return () => {
+    relayClient.off("message", onControl);
+    detachOwners();
+  };
 }
 
 async function findKnownOwner(ownerId: string): Promise<PeerRecord | null> {
@@ -588,7 +602,7 @@ const extension: ExtensionFactory = (api): void => {
       emitRuntimeEvent("session-changed", { endpoint_id: endpointIdentity.endpointId, runtime_instance_id: endpointIdentity.runtimeInstanceId, session_id: manager.getSessionId(), leaf_id: manager.getLeafId() ?? null });
       emitRuntimeReady(ctx);
       if (!sessionNewBridge.isRunning()) finishSessionReplacement();
-      void updateEndpoint().then(() => { announceSession(); });
+      void updateEndpoint();
     }
     try { currentThinking = pi.getThinkingLevel() as string | undefined; } catch { /* optional SDK capability */ }
     if (relayLifecycle.state === "idle") void start(ctx).catch((error: unknown) => {

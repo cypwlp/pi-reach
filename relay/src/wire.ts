@@ -32,6 +32,7 @@ export type ParsedHello = HostHello | OwnerHello;
 export type EndpointUpdate = { metadata?: RelayEndpointMetadata; authorizedOwnerIds?: Set<string> };
 export type PairingOffer = { code: string; endpointId: string; runtimeInstanceId: string; expiresAt: ExactInteger };
 export type ResolvePairingCode = { requestId: string; code: string };
+export type SessionAnnounce = { endpointId: string; runtimeInstanceId: string; sessionId: string; leafId?: string };
 
 export class WireError extends Error {
   constructor(readonly kind: "invalid" | "limit", message: string) {
@@ -139,6 +140,27 @@ export function parseEndpointUpdate(value: Record<string, unknown>, limits: Wire
   }
   if (update.metadata === undefined && update.authorizedOwnerIds === undefined) return invalid("empty endpoint update");
   return update;
+}
+
+export function parseSessionAnnounce(value: Record<string, unknown>): SessionAnnounce {
+  exactKeys(value, ["type", "endpoint_id", "runtime_instance_id", "session_id", "leaf_id"]);
+  if (value.type !== "session_announce") return invalid("invalid session announce");
+  const sessionId = announceId(value.session_id, "session_id");
+  const leafId = value.leaf_id === undefined || value.leaf_id === null ? undefined : announceId(value.leaf_id, "leaf_id");
+  return {
+    endpointId: uuid(value.endpoint_id),
+    runtimeInstanceId: uuid(value.runtime_instance_id),
+    sessionId,
+    ...(leafId === undefined ? {} : { leafId }),
+  };
+}
+
+// 只接受可安全落库的标识字符集：既避免把任意文本写进索引，也避免 SQL 注入面扩大。
+const ANNOUNCE_ID = /^[A-Za-z0-9._:-]{1,128}$/;
+
+function announceId(value: unknown, name: string): string {
+  if (typeof value !== "string" || !ANNOUNCE_ID.test(value)) return invalid(`invalid ${name}`);
+  return value;
 }
 
 export function parsePairingOffer(value: Record<string, unknown>): PairingOffer {
