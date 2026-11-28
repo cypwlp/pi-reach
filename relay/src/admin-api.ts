@@ -17,11 +17,13 @@ export type AdminApiConfig = {
   token: string;
   allowOrigin?: string;
   now?: () => number;
+  /** 标记 endpoint 是否在线；缺省时一律视为离线。 */
+  isOnline?: (deviceId: string, endpointId: string) => boolean;
 };
 
 export type AdminApi = { handle(request: IncomingMessage, response: ServerResponse): boolean };
 
-const MAX_BODY_BYTES = 0;
+const MAX_BODY_BYTES = 1024;
 const PREFIX = "/api/";
 
 export function createAdminApi(config: AdminApiConfig): AdminApi | undefined {
@@ -43,6 +45,31 @@ export function createAdminApi(config: AdminApiConfig): AdminApi | undefined {
       }
       if (!isAuthorized(request, expected)) {
         respond(response, 401, { error: "unauthorized" }, config.allowOrigin);
+        return true;
+      }
+      const pinMatch = /^\/api\/sessions\/([^"/]{1,128})\/pin$/.exec(path);
+      if (pinMatch !== null) {
+        if (request.method !== "POST") {
+          respond(response, 405, { error: "method_not_allowed" }, config.allowOrigin);
+          return true;
+        }
+        const sessionId = decodeURIComponent(pinMatch[1] ?? "");
+        void readJsonBody(request)
+          .then((body) => {
+            const pinned = body !== null && typeof body === "object" && typeof (body as { pinned?: unknown }).pinned === "boolean"
+              ? (body as { pinned: boolean }).pinned
+              : undefined;
+            if (pinned === undefined) {
+              respond(response, 400, { error: "invalid_body" }, config.allowOrigin);
+              return;
+            }
+            if (!config.store.setPinned(sessionId, pinned, (config.now ?? Date.now)())) {
+              respond(response, 404, { error: "unknown_session" }, config.allowOrigin);
+              return;
+            }
+            respond(response, 200, { sessionId, pinned }, config.allowOrigin);
+          })
+          .catch(() => respond(response, 400, { error: "invalid_body" }, config.allowOrigin));
         return true;
       }
       if (request.method !== "GET" && request.method !== "HEAD") {
@@ -68,7 +95,9 @@ export function createAdminApi(config: AdminApiConfig): AdminApi | undefined {
           ...(pinnedOnly ? { pinnedOnly: true } : {}),
           ...(Number.isFinite(limit) && limit > 0 ? { limit } : {}),
         });
-        respond(response, 200, { sessions }, config.allowOrigin, request.method === "HEAD");
+        const isOnline = config.isOnline;
+        const decorated = isOnline === undefined ? sessions : sessions.map((row) => ({ ...row, online: isOnline(row.deviceId, row.endpointId) }));
+        respond(response, 200, { sessions: decorated }, config.allowOrigin, request.method === "HEAD");
         return true;
       }
       respond(response, 404, { error: "not_found" }, config.allowOrigin);
@@ -117,4 +146,28 @@ function pathname(url: string): string | undefined {
   } catch {
     return undefined;
   }
+}
+
+function readJsonBody(request: IncomingMessage): Promise<unknown> {
+  return new Promise((resolve, reject) => {
+    const chunks: Buffer[] = [];
+    let size = 0;
+    request.on("data", (chunk: Buffer) => {
+      size += chunk.byteLength;
+      if (size > MAX_BODY_BYTES) {
+        request.destroy();
+        reject(new Error("body too large"));
+        return;
+      }
+      chunks.push(chunk);
+    });
+    request.on("end", () => {
+      try {
+        resolve(chunks.length === 0 ? null : JSON.parse(Buffer.concat(chunks).toString("utf8")));
+      } catch (error) {
+        reject(error instanceof Error ? error : new Error("invalid json"));
+      }
+    });
+    request.on("error", (error) => reject(error));
+  });
 }

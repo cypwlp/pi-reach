@@ -7,6 +7,7 @@ import WebSocket, { WebSocketServer, type RawData } from "ws";
 import { createAdminApi, type AdminApi } from "./admin-api.js";
 import { createChallenge, verifyAuth } from "./auth.js";
 import { DEFAULT_RELAY_PORT, resolveRelayLimits, type RelayLimits } from "./config.js";
+import { renderDashboard } from "./dashboard.js";
 import { DiscoveryCapacityError } from "./discovery-budget.js";
 import { PeerRegistry, type Outbound } from "./registry.js";
 import { readSessionHint } from "./session-index.js";
@@ -68,6 +69,7 @@ export async function startRelay(options: StartRelayOptions = {}): Promise<Relay
     : createAdminApi({
       store,
       token: options.adminToken,
+      isOnline: (deviceId, endpointId) => registry.isOnline(deviceId, endpointId),
       ...(options.adminOrigin === undefined ? {} : { allowOrigin: options.adminOrigin }),
     });
   const registry = new PeerRegistry(Date.now, limits);
@@ -499,6 +501,18 @@ class ConnectionBudget {
 
 function handleHttp(request: IncomingMessage, response: ServerResponse, admin: AdminApi | undefined): void {
   if (admin?.handle(request, response) === true) return;
+  if (request.method === "GET" && pathname(request.url) === "/sessions") {
+    const page = renderDashboard();
+    response.writeHead(200, {
+      "content-type": "text/html; charset=utf-8",
+      "content-length": String(Buffer.byteLength(page)),
+      "cache-control": "no-store",
+      "content-security-policy": "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'",
+      "x-content-type-options": "nosniff",
+    });
+    response.end(page);
+    return;
+  }
   if ((request.method === "GET" || request.method === "HEAD") && pathname(request.url) === "/health") {
     response.writeHead(200, { "content-type": "text/plain; charset=utf-8", "content-length": "2" });
     response.end(request.method === "HEAD" ? undefined : "OK");

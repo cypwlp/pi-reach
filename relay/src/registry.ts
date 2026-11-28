@@ -143,6 +143,12 @@ export class PeerRegistry {
     return true;
   }
 
+  /** 该 endpoint 当前是否有活跃连接（供管理 API 标记在线状态）。 */
+  isOnline(deviceId: string, endpointId: string): boolean {
+    const host = this.endpoints.get(endpointKey(deviceId, endpointId));
+    return host !== undefined && host.outbound.isOpen();
+  }
+
   isActiveHost(deviceId: string, endpointId: string, connId: number): boolean {
     return this.endpoints.get(endpointKey(deviceId, endpointId))?.connId === connId;
   }

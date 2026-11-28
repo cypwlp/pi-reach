@@ -70,4 +70,64 @@ describe("relay admin api", () => {
     expect(response.status).toBe(404);
     await relay.close();
   });
+  it("serves the dashboard page without a token and pins sessions with one", async () => {
+    const { base, store } = await start();
+    store.recordSession({ sessionId: "pin-me", deviceId: "dev", endpointId: "ep", at: 1 });
+
+    const page = await fetch(`${base}/sessions`);
+    expect(page.status).toBe(200);
+    expect(page.headers.get("content-type")).toContain("text/html");
+    const html = await page.text();
+    expect(html).toContain("Pi Reach");
+    expect(html).not.toContain(TOKEN);
+
+    const denied = await fetch(`${base}/api/sessions/pin-me/pin`, { method: "POST", body: JSON.stringify({ pinned: true }) });
+    expect(denied.status).toBe(401);
+
+    const pin = await fetch(`${base}/api/sessions/pin-me/pin`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${TOKEN}`, "content-type": "application/json" },
+      body: JSON.stringify({ pinned: true }),
+    });
+    expect(pin.status).toBe(200);
+    expect(store.listSessions({ pinnedOnly: true }).map((row) => row.sessionId)).toEqual(["pin-me"]);
+
+    const unpin = await fetch(`${base}/api/sessions/pin-me/pin`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${TOKEN}` },
+      body: JSON.stringify({ pinned: false }),
+    });
+    expect(unpin.status).toBe(200);
+    expect(store.listSessions({ pinnedOnly: true })).toEqual([]);
+  });
+
+  it("rejects bad pin payloads and unknown sessions", async () => {
+    const { base } = await start();
+    const invalid = await fetch(`${base}/api/sessions/whatever/pin`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${TOKEN}` },
+      body: JSON.stringify({ pinned: "yes" }),
+    });
+    expect(invalid.status).toBe(400);
+
+    const unknown = await fetch(`${base}/api/sessions/whatever/pin`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${TOKEN}` },
+      body: JSON.stringify({ pinned: true }),
+    });
+    expect(unknown.status).toBe(404);
+
+    const wrongMethod = await fetch(`${base}/api/sessions/whatever/pin`, { headers: { authorization: `Bearer ${TOKEN}` } });
+    expect(wrongMethod.status).toBe(405);
+  });
+
+  it("marks sessions online through the injected registry probe", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "pi-reach-online-"));
+    const store = openRelayStore(join(dir, "relay.sqlite"));
+    store.recordSession({ sessionId: "live", deviceId: "dev", endpointId: "ep", at: 1 });
+    const relay = await startRelay({ host: "127.0.0.1", port: 0, store, adminToken: TOKEN });
+    handles.push({ relay, store, dir });
+    const body = await (await fetch(`http://127.0.0.1:${relay.port}/api/sessions`, { headers: { authorization: `Bearer ${TOKEN}` } })).json() as { sessions: Array<{ online: boolean }> };
+    expect(body.sessions[0]?.online).toBe(false);
+  });
 });
