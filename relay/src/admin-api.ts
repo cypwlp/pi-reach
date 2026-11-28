@@ -19,6 +19,8 @@ export type AdminApiConfig = {
   now?: () => number;
   /** 标记 endpoint 是否在线；缺省时一律视为离线。 */
   isOnline?: (deviceId: string, endpointId: string) => boolean;
+  /** 免配对授权：把 owner 公钥推给该 device 的在线 endpoint，返回送达数。 */
+  grantOwner?: (deviceId: string, ownerId: string) => number;
 };
 
 export type AdminApi = { handle(request: IncomingMessage, response: ServerResponse): boolean };
@@ -47,27 +49,58 @@ export function createAdminApi(config: AdminApiConfig): AdminApi | undefined {
         respond(response, 401, { error: "unauthorized" }, config.allowOrigin);
         return true;
       }
-      const pinMatch = /^\/api\/sessions\/([^"/]{1,128})\/pin$/.exec(path);
-      if (pinMatch !== null) {
+      if (path === "/api/owners/grant") {
         if (request.method !== "POST") {
           respond(response, 405, { error: "method_not_allowed" }, config.allowOrigin);
           return true;
         }
-        const sessionId = decodeURIComponent(pinMatch[1] ?? "");
+        const grant = config.grantOwner;
+        if (grant === undefined) {
+          respond(response, 501, { error: "grant_unavailable" }, config.allowOrigin);
+          return true;
+        }
         void readJsonBody(request)
           .then((body) => {
-            const pinned = body !== null && typeof body === "object" && typeof (body as { pinned?: unknown }).pinned === "boolean"
-              ? (body as { pinned: boolean }).pinned
+            const record = body !== null && typeof body === "object" ? body as Record<string, unknown> : {};
+            const deviceId = typeof record.deviceId === "string" ? record.deviceId : "";
+            const ownerId = typeof record.ownerId === "string" ? record.ownerId : "";
+            if (!/^[A-Za-z0-9+/]{43}=$/.test(deviceId) || !/^[A-Za-z0-9+/]{43}=$/.test(ownerId)) {
+              respond(response, 400, { error: "invalid_key" }, config.allowOrigin);
+              return;
+            }
+            const delivered = grant(deviceId, ownerId);
+            respond(response, delivered > 0 ? 200 : 404, { deviceId, delivered }, config.allowOrigin);
+          })
+          .catch(() => respond(response, 400, { error: "invalid_body" }, config.allowOrigin));
+        return true;
+      }
+
+      const flagMatch = /^\/api\/sessions\/([^"/]{1,128})\/(pin|resident)$/.exec(path);
+      if (flagMatch !== null) {
+        if (request.method !== "POST") {
+          respond(response, 405, { error: "method_not_allowed" }, config.allowOrigin);
+          return true;
+        }
+        const sessionId = decodeURIComponent(flagMatch[1] ?? "");
+        const flag = flagMatch[2] === "resident" ? "resident" : "pinned";
+        void readJsonBody(request)
+          .then((body) => {
+            const value = body !== null && typeof body === "object" && typeof (body as Record<string, unknown>)[flag] === "boolean"
+              ? (body as Record<string, boolean>)[flag]
               : undefined;
-            if (pinned === undefined) {
+            if (value === undefined) {
               respond(response, 400, { error: "invalid_body" }, config.allowOrigin);
               return;
             }
-            if (!config.store.setPinned(sessionId, pinned, (config.now ?? Date.now)())) {
+            const at = (config.now ?? Date.now)();
+            const updated = flag === "resident"
+              ? config.store.setResident(sessionId, value, at)
+              : config.store.setPinned(sessionId, value, at);
+            if (!updated) {
               respond(response, 404, { error: "unknown_session" }, config.allowOrigin);
               return;
             }
-            respond(response, 200, { sessionId, pinned }, config.allowOrigin);
+            respond(response, 200, { sessionId, [flag]: value }, config.allowOrigin);
           })
           .catch(() => respond(response, 400, { error: "invalid_body" }, config.allowOrigin));
         return true;
@@ -89,10 +122,12 @@ export function createAdminApi(config: AdminApiConfig): AdminApi | undefined {
         const query = new URLSearchParams(url.includes("?") ? url.slice(url.indexOf("?") + 1) : "");
         const deviceId = query.get("device_id") ?? undefined;
         const pinnedOnly = query.get("pinned") === "1";
+        const residentOnly = query.get("resident") === "1";
         const limit = Number(query.get("limit") ?? "");
         const sessions = config.store.listSessions({
           ...(deviceId === undefined ? {} : { deviceId }),
           ...(pinnedOnly ? { pinnedOnly: true } : {}),
+          ...(residentOnly ? { residentOnly: true } : {}),
           ...(Number.isFinite(limit) && limit > 0 ? { limit } : {}),
         });
         const isOnline = config.isOnline;

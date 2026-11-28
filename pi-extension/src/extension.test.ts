@@ -1452,4 +1452,20 @@ describe("Pi Reach endpoint extension", () => {
     })));
   });
 
+  test("accepts Relay owner_grant without a pairing code", async () => {
+    const pi = makePi();
+    (extension as ExtensionFactory)(pi);
+    const manager = { getSessionId: () => "grant-session", getBranch: () => [], getCwd: () => "/workspace", appendCustomEntry: vi.fn(), getLeafId: () => "grant-session" };
+    pi.handlers.get("session_start")?.({}, { ...ctx(), sessionManager: manager });
+    await _connectForTest(ctx());
+    const relay = relays.at(-1)!;
+    addPeer.mockClear();
+
+    relay.emit("message", JSON.stringify({ type: "owner_grant", owner_id: ownerId(3) }));
+
+    await vi.waitFor(() => expect(addPeer).toHaveBeenCalledWith(expect.objectContaining({
+      remote_epk: ownerId(3),
+      name: "Pi Reach Web",
+    })));
+  });
 });

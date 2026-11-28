@@ -14,6 +14,22 @@ import type { TimelineV2Service } from "./v2_service.js";
 
 type UserMessageFrame = Extract<ClientFrame, { type: "user_message" }>;
 
+/**
+ * Pi 自己的消息 schema 限制单个 text block <= 1 MiB，超过会在 SDK 内部抛 Zod 错误，
+ * 且该异常发生在异步管线里，会直接把 Pi 进程打崩。这里提前用同一上限拒绝，
+ * 让 PWA 收到可读的拒绝而不是断线。
+ */
+const MAX_USER_TEXT_CHARS = 1024 * 1024;
+const MAX_USER_PAYLOAD_BYTES = 3 * 1024 * 1024;
+
+function oversized(frame: UserMessageFrame): boolean {
+  if (frame.text.length > MAX_USER_TEXT_CHARS) return true;
+  const images = frame.images ?? [];
+  let bytes = frame.text.length;
+  for (const image of images) bytes += image.data.length;
+  return bytes > MAX_USER_PAYLOAD_BYTES;
+}
+
 export type UserDeliveryRejection = {
   kind: "rejected";
   code: "invalid_target" | "unavailable" | "queue_full";
@@ -67,6 +83,8 @@ export class UserDeliveryBinding {
   }
 
   submit(frame: UserMessageFrame, correlation: Correlation, scope: UserDeliveryScopeInput): UserDeliveryEnqueueResult | UserDeliveryRejection | true {
+    // 超大消息直接拒绝：不能让 Pi 的 schema 异常冒到进程层（会崩溃）。
+    if (oversized(frame)) return { kind: "rejected", code: "invalid_target", retryable: false };
     if (frame.attachment_ids && frame.streaming_behavior === "steer") return "conflict";
     if (frame.streaming_behavior === "steer") return this.sendSteer(messageContent(frame), correlation);
     // 尚无可投递的 Pi 上下文：未入队也未调用 SDK，属于可重试的确定拒绝而非未知。

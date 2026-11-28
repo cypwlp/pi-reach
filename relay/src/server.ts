@@ -5,9 +5,11 @@ import type { Duplex } from "node:stream";
 import WebSocket, { WebSocketServer, type RawData } from "ws";
 
 import { createAdminApi, type AdminApi } from "./admin-api.js";
+import { createAuthApi, type AuthApi } from "./auth-api.js";
 import { createChallenge, verifyAuth } from "./auth.js";
 import { DEFAULT_RELAY_PORT, resolveRelayLimits, type RelayLimits } from "./config.js";
 import { renderDashboard } from "./dashboard.js";
+import { renderLogin } from "./login-page.js";
 import { DiscoveryCapacityError } from "./discovery-budget.js";
 import { PeerRegistry, type Outbound } from "./registry.js";
 import { readSessionHint } from "./session-index.js";
@@ -70,9 +72,16 @@ export async function startRelay(options: StartRelayOptions = {}): Promise<Relay
       store,
       token: options.adminToken,
       isOnline: (deviceId, endpointId) => registry.isOnline(deviceId, endpointId),
+      grantOwner: (deviceId, ownerId) => {
+        store.addGrant(deviceId, ownerId, Date.now());
+        return registry.grantOwner(deviceId, ownerId);
+      },
       ...(options.adminOrigin === undefined ? {} : { allowOrigin: options.adminOrigin }),
     });
   const registry = new PeerRegistry(Date.now, limits);
+  const auth: AuthApi | undefined = store === undefined
+    ? undefined
+    : createAuthApi({ store, grantOwner: (deviceId, ownerId) => registry.grantOwner(deviceId, ownerId) });
   const transports = new TransportPool(limits);
   const budget = new ConnectionBudget(limits.maxConnections, limits.maxPendingAuth);
   const sessions = new Set<PeerSession>();
@@ -90,7 +99,7 @@ export async function startRelay(options: StartRelayOptions = {}): Promise<Relay
     { connectionsCheckingInterval: Math.min(limits.helloTimeoutMs, 1_000) },
     (request, response) => {
       clearHttpDeadline(request.socket);
-      handleHttp(request, response, admin);
+      handleHttp(request, response, admin, auth);
     },
   );
   server.headersTimeout = limits.helloTimeoutMs;
@@ -271,6 +280,11 @@ class PeerSession {
     this.state = "ready";
     if (connection.role === "host" && hello.role === "host") {
       this.observeEndpoint(connection.deviceId, connection.endpointId, hello.metadata);
+      // 已授权的浏览器在这个 device 上线时重新下发，避免重启后要再点一次「打开对话」。
+      const grants = this.store?.listGrants(connection.deviceId) ?? [];
+      for (const ownerId of grants) {
+        this.transport.send(JSON.stringify({ type: "owner_grant", owner_id: ownerId }));
+      }
       // 主动询问当前会话：host 可能在此前已经启动过会话，而 session_announce 只会在
       // endpoint_update 成功后才发送。老 Extension 不认识该控制帧，会直接忽略。
       this.transport.send(JSON.stringify({ type: "session_query" }));
@@ -499,7 +513,21 @@ class ConnectionBudget {
   }
 }
 
-function handleHttp(request: IncomingMessage, response: ServerResponse, admin: AdminApi | undefined): void {
+function handleHttp(request: IncomingMessage, response: ServerResponse, admin: AdminApi | undefined, auth: AuthApi | undefined): void {
+  // 登录相关接口必须先于管理 API：它们自带会话 Cookie 校验，不依赖 Bearer token。
+  if (auth?.handle(request, response) === true) return;
+  if (request.method === "GET" && pathname(request.url) === "/login") {
+    const page = renderLogin();
+    response.writeHead(200, {
+      "content-type": "text/html; charset=utf-8",
+      "content-length": String(Buffer.byteLength(page)),
+      "cache-control": "no-store",
+      "content-security-policy": "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'",
+      "x-content-type-options": "nosniff",
+    });
+    response.end(page);
+    return;
+  }
   if (admin?.handle(request, response) === true) return;
   if (request.method === "GET" && pathname(request.url) === "/sessions") {
     const page = renderDashboard();

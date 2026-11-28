@@ -38,9 +38,14 @@ export type SessionRow = {
   lastSeen: number;
   pinned: boolean;
   pinnedAt: number | null;
+  /** 常驻（supervisor 会保活）；与「收藏」是两件事。 */
+  resident: boolean;
+  residentAt: number | null;
 };
 
-export type ListSessionsOptions = { limit?: number; deviceId?: string; pinnedOnly?: boolean };
+export type ListSessionsOptions = { limit?: number; deviceId?: string; pinnedOnly?: boolean; residentOnly?: boolean };
+
+export type UserRecord = { username: string; salt: string; hash: string; totpSecret: string };
 
 export type RelayStore = {
   recordEndpoint(endpoint: EndpointSnapshot, at: number): void;
@@ -48,6 +53,19 @@ export type RelayStore = {
   listSessions(options?: ListSessionsOptions): SessionRow[];
   pinnedSessionIds(limit?: number): string[];
   setPinned(sessionId: string, pinned: boolean, at: number): boolean;
+  upsertUser(user: UserRecord, at: number): void;
+  getUser(username: string): UserRecord | undefined;
+  createAuthSession(tokenHash: string, username: string, createdAt: number, expiresAt: number): void;
+  resolveAuthSession(tokenHash: string, now: number): { username: string } | undefined;
+  deleteAuthSession(tokenHash: string): void;
+  purgeAuthSessions(now: number): void;
+  /** 索引里出现过的所有 device（用来在登录时一次性授权全部电脑）。 */
+  listDeviceIds(): string[];
+  /** 免配对授权：记录 owner 公钥，host 每次上线时重新下发。 */
+  addGrant(deviceId: string, ownerId: string, at: number): void;
+  listGrants(deviceId: string): string[];
+  residentSessionIds(limit?: number): string[];
+  setResident(sessionId: string, resident: boolean, at: number): boolean;
   getSetting(key: string): string | undefined;
   setSetting(key: string, value: string, at: number): void;
   /** 手动清理超出上限的非 pinned 会话，返回删除行数。 */
@@ -57,7 +75,7 @@ export type RelayStore = {
 
 export type OpenStoreOptions = { maxSessions?: number };
 
-const SCHEMA_VERSION = 1;
+const SCHEMA_VERSION = 2;
 const DEFAULT_MAX_SESSIONS = 5_000;
 const PRUNE_INTERVAL = 256;
 const MAX_TEXT_CHARS = 512;
@@ -88,11 +106,37 @@ CREATE TABLE IF NOT EXISTS sessions (
   first_seen INTEGER NOT NULL,
   last_seen INTEGER NOT NULL,
   pinned INTEGER NOT NULL DEFAULT 0,
-  pinned_at INTEGER
+  pinned_at INTEGER,
+  resident INTEGER NOT NULL DEFAULT 0,
+  resident_at INTEGER
 ) WITHOUT ROWID;
 
 CREATE INDEX IF NOT EXISTS sessions_last_seen ON sessions (last_seen DESC);
 CREATE INDEX IF NOT EXISTS sessions_device ON sessions (device_id, last_seen DESC);
+
+CREATE TABLE IF NOT EXISTS grants (
+  device_id TEXT NOT NULL,
+  owner_id TEXT NOT NULL,
+  created_at INTEGER NOT NULL,
+  PRIMARY KEY (device_id, owner_id)
+) WITHOUT ROWID;
+
+CREATE TABLE IF NOT EXISTS users (
+  username TEXT PRIMARY KEY,
+  salt TEXT NOT NULL,
+  hash TEXT NOT NULL,
+  totp_secret TEXT NOT NULL,
+  created_at INTEGER NOT NULL
+) WITHOUT ROWID;
+
+CREATE TABLE IF NOT EXISTS auth_sessions (
+  token_hash TEXT PRIMARY KEY,
+  username TEXT NOT NULL,
+  created_at INTEGER NOT NULL,
+  expires_at INTEGER NOT NULL
+) WITHOUT ROWID;
+
+CREATE INDEX IF NOT EXISTS auth_sessions_expiry ON auth_sessions (expires_at);
 
 CREATE TABLE IF NOT EXISTS settings (
   key TEXT PRIMARY KEY,
@@ -109,6 +153,7 @@ export function openRelayStore(file: string, options: OpenStoreOptions = {}): Re
   db.exec("PRAGMA synchronous = NORMAL");
   db.exec("PRAGMA busy_timeout = 2000");
   db.exec(SCHEMA);
+  ensureSessionColumns(db);
   db.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`);
 
   const upsertEndpoint = db.prepare(`
@@ -137,13 +182,34 @@ export function openRelayStore(file: string, options: OpenStoreOptions = {}): Re
   `);
   const selectSessions = db.prepare(`
     SELECT session_id, device_id, endpoint_id, leaf_id, last_frame_type, name, cwd, model,
-           first_seen, last_seen, pinned, pinned_at
+           first_seen, last_seen, pinned, pinned_at, resident, resident_at
     FROM sessions
-    WHERE (? IS NULL OR device_id = ?) AND (? = 0 OR pinned = 1)
-    ORDER BY pinned DESC, last_seen DESC
+    WHERE (? IS NULL OR device_id = ?)
+      AND (? = 0 OR pinned = 1)
+      AND (? = 0 OR resident = 1)
+    ORDER BY pinned DESC, resident DESC, last_seen DESC
     LIMIT ?
   `);
   const selectPinned = db.prepare("SELECT session_id FROM sessions WHERE pinned = 1 ORDER BY pinned_at DESC LIMIT ?");
+  const selectResident = db.prepare("SELECT session_id FROM sessions WHERE resident = 1 ORDER BY resident_at DESC LIMIT ?");
+  const upsertGrant = db.prepare(`
+    INSERT INTO grants (device_id, owner_id, created_at) VALUES (?, ?, ?)
+    ON CONFLICT (device_id, owner_id) DO NOTHING
+  `);
+  const selectGrants = db.prepare("SELECT owner_id FROM grants WHERE device_id = ? ORDER BY created_at ASC");
+  const upsertUserRow = db.prepare(`
+    INSERT INTO users (username, salt, hash, totp_secret, created_at) VALUES (?, ?, ?, ?, ?)
+    ON CONFLICT (username) DO UPDATE SET salt = excluded.salt, hash = excluded.hash, totp_secret = excluded.totp_secret
+  `);
+  const selectUser = db.prepare("SELECT username, salt, hash, totp_secret FROM users WHERE username = ?");
+  const insertAuthSession = db.prepare("INSERT INTO auth_sessions (token_hash, username, created_at, expires_at) VALUES (?, ?, ?, ?)");
+  const selectAuthSession = db.prepare("SELECT username, expires_at FROM auth_sessions WHERE token_hash = ?");
+  const deleteAuthSessionRow = db.prepare("DELETE FROM auth_sessions WHERE token_hash = ?");
+  const purgeAuthSessionsRows = db.prepare("DELETE FROM auth_sessions WHERE expires_at <= ?");
+  const selectDeviceIds = db.prepare(
+    "SELECT device_id FROM endpoints UNION SELECT device_id FROM sessions",
+  );
+  const updateResident = db.prepare("UPDATE sessions SET resident = ?, resident_at = ? WHERE session_id = ?");
   const updatePin = db.prepare("UPDATE sessions SET pinned = ?, pinned_at = ? WHERE session_id = ?");
   const selectSetting = db.prepare("SELECT value FROM settings WHERE key = ?");
   const upsertSetting = db.prepare(`
@@ -206,7 +272,8 @@ export function openRelayStore(file: string, options: OpenStoreOptions = {}): Re
       const limit = boundedLimit(options.limit);
       const deviceId = options.deviceId ?? null;
       const pinnedOnly = options.pinnedOnly === true ? 1 : 0;
-      const rows = selectSessions.all(deviceId, deviceId, pinnedOnly, limit) as RawSessionRow[];
+      const residentOnly = options.residentOnly === true ? 1 : 0;
+      const rows = selectSessions.all(deviceId, deviceId, pinnedOnly, residentOnly, limit) as RawSessionRow[];
       return rows.map(toSessionRow);
     },
 
@@ -216,6 +283,59 @@ export function openRelayStore(file: string, options: OpenStoreOptions = {}): Re
 
     setPinned(sessionId, pinned, at) {
       const result = updatePin.run(pinned ? 1 : 0, pinned ? timestamp(at) : null, sessionId);
+      return Number(result.changes) > 0;
+    },
+
+    upsertUser(user, at) {
+      upsertUserRow.run(user.username, user.salt, user.hash, user.totpSecret, timestamp(at));
+    },
+
+    getUser(username) {
+      const row = selectUser.get(username) as { username: string; salt: string; hash: string; totp_secret: string } | undefined;
+      if (row === undefined) return undefined;
+      return { username: row.username, salt: row.salt, hash: row.hash, totpSecret: row.totp_secret };
+    },
+
+    createAuthSession(tokenHash, username, createdAt, expiresAt) {
+      insertAuthSession.run(tokenHash, username, timestamp(createdAt), timestamp(expiresAt));
+    },
+
+    resolveAuthSession(tokenHash, now) {
+      const row = selectAuthSession.get(tokenHash) as { username: string; expires_at: number } | undefined;
+      if (row === undefined) return undefined;
+      if (Number(row.expires_at) <= now) {
+        deleteAuthSessionRow.run(tokenHash);
+        return undefined;
+      }
+      return { username: row.username };
+    },
+
+    deleteAuthSession(tokenHash) {
+      deleteAuthSessionRow.run(tokenHash);
+    },
+
+    purgeAuthSessions(now) {
+      purgeAuthSessionsRows.run(timestamp(now));
+    },
+
+    listDeviceIds() {
+      return (selectDeviceIds.all() as Array<{ device_id: string }>).map((row) => row.device_id);
+    },
+
+    addGrant(deviceId, ownerId, at) {
+      upsertGrant.run(deviceId, ownerId, timestamp(at));
+    },
+
+    listGrants(deviceId) {
+      return (selectGrants.all(deviceId) as Array<{ owner_id: string }>).map((row) => row.owner_id);
+    },
+
+    residentSessionIds(limit = MAX_LIMIT) {
+      return (selectResident.all(boundedLimit(limit)) as Array<{ session_id: string }>).map((row) => row.session_id);
+    },
+
+    setResident(sessionId, resident, at) {
+      const result = updateResident.run(resident ? 1 : 0, resident ? timestamp(at) : null, sessionId);
       return Number(result.changes) > 0;
     },
 
@@ -254,7 +374,19 @@ type RawSessionRow = {
   last_seen: number;
   pinned: number;
   pinned_at: number | null;
+  resident: number;
+  resident_at: number | null;
 };
+
+/** 老库（schema v1）没有 resident 列，线上按需补列，不动既有数据。 */
+function ensureSessionColumns(db: DatabaseSync): void {
+  const columns = new Set(
+    (db.prepare("PRAGMA table_info(sessions)").all() as Array<{ name?: unknown }>)
+      .map((row) => (typeof row.name === "string" ? row.name : "")),
+  );
+  if (!columns.has("resident")) db.exec("ALTER TABLE sessions ADD COLUMN resident INTEGER NOT NULL DEFAULT 0");
+  if (!columns.has("resident_at")) db.exec("ALTER TABLE sessions ADD COLUMN resident_at INTEGER");
+}
 
 function toSessionRow(row: RawSessionRow): SessionRow {
   return {
@@ -270,6 +402,8 @@ function toSessionRow(row: RawSessionRow): SessionRow {
     lastSeen: row.last_seen,
     pinned: row.pinned === 1,
     pinnedAt: row.pinned_at,
+    resident: row.resident === 1,
+    residentAt: row.resident_at,
   };
 }
 

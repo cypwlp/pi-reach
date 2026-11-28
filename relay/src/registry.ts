@@ -149,6 +149,20 @@ export class PeerRegistry {
     return host !== undefined && host.outbound.isOpen();
   }
 
+  /**
+   * 免配对授权：把某个 owner 公钥推给该 device 的所有在线 endpoint。
+   * Pi 端收到后写入已配对记录并刷新 endpoint_update，Relay 的 ACL 随之更新。
+   */
+  grantOwner(deviceId: string, ownerId: string): number {
+    let sent = 0;
+    for (const [key, host] of this.endpoints) {
+      const [registeredDeviceId] = splitEndpointKey(key);
+      if (registeredDeviceId !== deviceId || !host.outbound.isOpen()) continue;
+      if (host.outbound.send(stringifyWire({ type: "owner_grant", owner_id: ownerId }))) sent += 1;
+    }
+    return sent;
+  }
+
   isActiveHost(deviceId: string, endpointId: string, connId: number): boolean {
     return this.endpoints.get(endpointKey(deviceId, endpointId))?.connId === connId;
   }

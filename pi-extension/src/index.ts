@@ -408,8 +408,15 @@ function installRouteListener(relayClient: RelayClient): () => void {
   // 只靠 endpoint_update 的时机无法保证被宣告。
   const onControl = (line: string): void => {
     try {
-      const frame = JSON.parse(line) as { type?: unknown };
+      const frame = JSON.parse(line) as { type?: unknown; owner_id?: unknown };
       if (frame?.type === "session_query") announceSession(relayClient);
+      // 免配对授权：Relay 已用管理凭证确认这个浏览器可信，直接把它的公钥写进已配对清单，
+      // 之后刷新 endpoint_update，Relay 的 ACL 与浏览器列表都会同步。
+      if (frame?.type === "owner_grant" && typeof frame.owner_id === "string") {
+        void addPeer({ name: "Pi Reach Web", remote_epk: frame.owner_id, paired_at: new Date().toISOString() })
+          .then(() => updateEndpoint(relayClient))
+          .catch(() => undefined);
+      }
     } catch { /* ignore malformed control frames */ }
   };
   relayClient.on("message", onControl);

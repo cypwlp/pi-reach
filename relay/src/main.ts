@@ -4,6 +4,7 @@ import { pathToFileURL } from "node:url";
 import { loadCliConfig } from "./config.js";
 import { createBoundedLogger } from "./logger.js";
 import { startRelay, type RelayHandle } from "./server.js";
+import { bootstrapAccount } from "./auth-api.js";
 import { openRelayStore, type RelayStore } from "./store.js";
 
 const logEvent = createBoundedLogger(process.stderr);
@@ -11,6 +12,14 @@ const logEvent = createBoundedLogger(process.stderr);
 export async function runCli(): Promise<void> {
   const config = loadCliConfig();
   const store = config.storeFile === undefined ? undefined : openRelayStore(config.storeFile);
+  if (store !== undefined) {
+    const account = bootstrapAccount(store, process.env, Date.now());
+    if (account !== undefined && account.otpauth !== undefined) {
+      // 首次播种时把 otpauth 打到日志，方便用验证器扫码；已存在则只提示。
+      process.stderr.write(`${JSON.stringify({ event: "auth_account_ready", username: account.username, created: account.created, otpauth: account.otpauth })}
+`);
+    }
+  }
   let relay: RelayHandle;
   try {
     relay = await startRelay({

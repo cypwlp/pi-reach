@@ -80,6 +80,24 @@ function editableHistory(frames: readonly ServerFrame[]): boolean[] {
 }
 
 describe("UserDeliveryBinding", () => {
+  test("rejects oversized text instead of letting Pi's schema throw", async () => {
+    const chain = sendChain(() => true);
+    const huge = user(chain.service.leafId);
+    huge.text = "x".repeat(1024 * 1024 + 1);
+
+    const result = chain.binding.submit(huge, { ownerId: "owner-1", sessionId: "s" } as never, {
+      ownerId: "owner-1",
+      sessionId: chain.service.sessionId,
+      leafId: chain.service.leafId,
+      service: chain.service,
+      clientRequestId: huge.client_request_id,
+    });
+
+    expect(result).toEqual({ kind: "rejected", code: "invalid_target", retryable: false });
+    await nextMacrotask();
+    expect(chain.pi.sendUserMessage).not.toHaveBeenCalled();
+  });
+
   test("sends started/status before removing a normal in-flight item from the snapshot", async () => {
     const chain = sendChain(() => true);
 

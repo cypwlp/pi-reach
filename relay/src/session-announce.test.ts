@@ -186,4 +186,48 @@ describe("session_announce", () => {
     });
     expect(answer).toBe("session_query");
   });
+  it("pushes owner_grant to the host of that device (no pairing code needed)", async () => {
+    const { relay, base } = await startRelayWithStore();
+    const keys = hostKeys();
+    const endpointId = randomUUID();
+    const socket = await connectHost(relay.port, {
+      type: "hello",
+      protocol_version: 2,
+      role: "host",
+      pubkey: keys.pub,
+      endpoint_id: endpointId,
+      runtime_instance_id: randomUUID(),
+      metadata: { kind: "interactive" },
+      authorized_owner_ids: [],
+    }, keys.priv);
+
+    const ownerKeys = hostKeys();
+    const frames: Array<{ type?: string; owner_id?: string }> = [];
+    socket.on("message", (raw) => { frames.push(JSON.parse(String(raw)) as { type?: string }); });
+
+    const response = await fetch(`${base}/api/owners/grant`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${TOKEN}`, "content-type": "application/json" },
+      body: JSON.stringify({ deviceId: keys.pub, ownerId: ownerKeys.pub }),
+    });
+    expect(response.status).toBe(200);
+
+    await waitFor(async () => frames.find((frame) => frame.type === "owner_grant"));
+    expect(frames.find((frame) => frame.type === "owner_grant")?.owner_id).toBe(ownerKeys.pub);
+
+    const missing = await fetch(`${base}/api/owners/grant`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${TOKEN}`, "content-type": "application/json" },
+      body: JSON.stringify({ deviceId: ownerKeys.pub, ownerId: ownerKeys.pub }),
+    });
+    expect(missing.status).toBe(404);
+
+    const invalid = await fetch(`${base}/api/owners/grant`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${TOKEN}`, "content-type": "application/json" },
+      body: JSON.stringify({ deviceId: "nope", ownerId: "nope" }),
+    });
+    expect(invalid.status).toBe(400);
+    socket.close();
+  });
 });

@@ -130,4 +130,37 @@ describe("relay admin api", () => {
     const body = await (await fetch(`http://127.0.0.1:${relay.port}/api/sessions`, { headers: { authorization: `Bearer ${TOKEN}` } })).json() as { sessions: Array<{ online: boolean }> };
     expect(body.sessions[0]?.online).toBe(false);
   });
+  it("toggles resident independently of pin and filters by resident", async () => {
+    const { base, store } = await start();
+    store.recordSession({ sessionId: "keep-me", deviceId: "dev", endpointId: "ep", at: 1 });
+    store.recordSession({ sessionId: "star-me", deviceId: "dev", endpointId: "ep", at: 2 });
+
+    const resident = await fetch(`${base}/api/sessions/keep-me/resident`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${TOKEN}` },
+      body: JSON.stringify({ resident: true }),
+    });
+    expect(resident.status).toBe(200);
+
+    const pinned = await fetch(`${base}/api/sessions/star-me/pin`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${TOKEN}` },
+      body: JSON.stringify({ pinned: true }),
+    });
+    expect(pinned.status).toBe(200);
+
+    const residentList = await (await fetch(`${base}/api/sessions?resident=1`, { headers: { authorization: `Bearer ${TOKEN}` } })).json() as { sessions: Array<{ sessionId: string; resident: boolean; pinned: boolean }> };
+    expect(residentList.sessions.map((row) => row.sessionId)).toEqual(["keep-me"]);
+    expect(residentList.sessions[0]).toMatchObject({ resident: true, pinned: false });
+
+    const pinnedList = await (await fetch(`${base}/api/sessions?pinned=1`, { headers: { authorization: `Bearer ${TOKEN}` } })).json() as { sessions: Array<{ sessionId: string }> };
+    expect(pinnedList.sessions.map((row) => row.sessionId)).toEqual(["star-me"]);
+
+    const bad = await fetch(`${base}/api/sessions/keep-me/resident`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${TOKEN}` },
+      body: JSON.stringify({ resident: "yes" }),
+    });
+    expect(bad.status).toBe(400);
+  });
 });

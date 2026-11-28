@@ -82,4 +82,45 @@ describe("relay session store", () => {
     store.close();
     expect(() => store.close()).not.toThrow();
   });
+  it("keeps pin (favourite) and resident (keep-alive) independent", () => {
+    const store = openRelayStore(tempFile());
+    store.recordSession({ sessionId: "fav", deviceId: "dev", endpointId: "ep", at: 1 });
+    store.recordSession({ sessionId: "live", deviceId: "dev", endpointId: "ep", at: 2 });
+
+    expect(store.setPinned("fav", true, 10)).toBe(true);
+    expect(store.setResident("live", true, 11)).toBe(true);
+
+    const rows = store.listSessions();
+    expect(rows.find((row) => row.sessionId === "fav")).toMatchObject({ pinned: true, resident: false });
+    expect(rows.find((row) => row.sessionId === "live")).toMatchObject({ pinned: false, resident: true });
+    expect(store.pinnedSessionIds()).toEqual(["fav"]);
+    expect(store.residentSessionIds()).toEqual(["live"]);
+    expect(store.listSessions({ residentOnly: true }).map((row) => row.sessionId)).toEqual(["live"]);
+    expect(store.listSessions({ pinnedOnly: true }).map((row) => row.sessionId)).toEqual(["fav"]);
+    expect(store.setResident("missing", true, 1)).toBe(false);
+    store.close();
+  });
+
+  it("migrates a schema v1 database without losing rows", () => {
+    const file = tempFile();
+    const legacy = openRelayStore(file);
+    legacy.recordSession({ sessionId: "old-row", deviceId: "dev", endpointId: "ep", at: 1 });
+    legacy.setPinned("old-row", true, 2);
+    legacy.close();
+
+    // 把新列移除，模拟升级前的旧库。
+    const { DatabaseSync } = require("node:sqlite") as typeof import("node:sqlite");
+    const raw = new DatabaseSync(file);
+    raw.exec("ALTER TABLE sessions DROP COLUMN resident");
+    raw.exec("ALTER TABLE sessions DROP COLUMN resident_at");
+    raw.exec("PRAGMA user_version = 1");
+    raw.close();
+
+    const migrated = openRelayStore(file);
+    const row = migrated.listSessions()[0];
+    expect(row).toMatchObject({ sessionId: "old-row", pinned: true, resident: false });
+    expect(migrated.setResident("old-row", true, 3)).toBe(true);
+    expect(migrated.residentSessionIds()).toEqual(["old-row"]);
+    migrated.close();
+  });
 });
