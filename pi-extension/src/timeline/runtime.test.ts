@@ -1,5 +1,6 @@
 import { describe, expect, test, vi } from "vitest";
 import { SessionManager } from "@earendil-works/pi-coding-agent";
+import { MAX_TEXT_CHARS } from "@pi-reach/protocol/session";
 import type { TimelinePartial } from "../protocol/v2/index.js";
 import { TimelineRuntime, TIMELINE_MARKER, type Correlation } from "./runtime.js";
 import { TOOL_PREPARATION_STRING_CHARS, TOOL_PREPARATION_THROTTLE_MS } from "./tool_preparation.js";
@@ -950,5 +951,17 @@ describe("TimelineRuntime", () => {
     runtime.onMessageEnd(user, session);
     await nextMacrotask();
     expect(runtime.getPublishedEvents().map((event) => event.event_id)).toEqual([started.eventId]);
+  });
+
+  test("truncates oversized historical messages instead of throwing", () => {
+    const session = SessionManager.inMemory(process.cwd());
+    session.appendMessage(userMessage("x".repeat(1024 * 1024 + 1)) as never);
+
+    const events = new TimelineRuntime().recover(session);
+    const user = events.find((event) => event.kind === "user") as { blocks: Array<{ text?: string }> } | undefined;
+    expect(user).toBeTruthy();
+    const text = user!.blocks[0]?.text ?? "";
+    expect(text.length).toBeLessThanOrEqual(MAX_TEXT_CHARS);
+    expect(text).toContain("已截断");
   });
 });

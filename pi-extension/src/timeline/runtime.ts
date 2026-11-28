@@ -2,6 +2,7 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import { randomUUID } from "node:crypto";
 import type { MessageUpdateEvent, SessionManager, ToolExecutionEndEvent, ToolExecutionStartEvent, ToolExecutionUpdateEvent } from "@earendil-works/pi-coding-agent";
 import { MarkerSchemaV2, TimelineEventSchema, type JsonValue, type MarkerV2, type TimelineEvent, type TimelinePartial } from "../protocol/v2/index.js";
+import { MAX_TEXT_CHARS } from "@pi-reach/protocol/session";
 import { attachmentRecords, attachmentDisplayBlocks, userContentBlocks } from "./attachment_content.js";
 import type { AttachmentMetadata } from "@pi-reach/protocol/session";
 import { partialDeltaChunks } from "./partial_delta.js";
@@ -644,8 +645,8 @@ export class TimelineRuntime {
       const senderRef = marker.kind === "user" && marker.sender_ref ? { sender_ref: marker.sender_ref } : {};
       return TimelineEventSchema.parse({
         ...base, group_id: groupId, kind: "user", message_id: marker.event_id,
-        blocks: attachmentMetadata && attachmentMetadata.sender_ref === senderRef.sender_ref
-          ? attachmentDisplayBlocks(attachmentMetadata) : userContentBlocks(message.content),
+        blocks: this.clampBlocks(attachmentMetadata && attachmentMetadata.sender_ref === senderRef.sender_ref
+          ? attachmentDisplayBlocks(attachmentMetadata) : userContentBlocks(message.content)),
         origin: correlation.origin, delivery: correlation.delivery,
         status: "committed", ...senderRef,
       });
@@ -656,11 +657,11 @@ export class TimelineRuntime {
           ...base,
           group_id: groupId,
           kind: "provider_error",
-          message: this.nonEmpty(message.errorMessage ?? this.textFromContent(message.content) ?? "Provider error"),
+          message: this.clampText(this.nonEmpty(message.errorMessage ?? this.textFromContent(message.content) ?? "Provider error")),
         });
       }
       return TimelineEventSchema.parse({
-        ...base, group_id: groupId, kind: "assistant", blocks: this.assistantBlocks(message.content),
+        ...base, group_id: groupId, kind: "assistant", blocks: this.clampBlocks(this.assistantBlocks(message.content)),
         status: message.stopReason === "aborted" ? "interrupted" : "complete",
       });
     }
@@ -684,6 +685,26 @@ export class TimelineRuntime {
     if (Number.isFinite(entryMs) && entryMs >= 0) return entryMs;
     if (typeof messageTimestamp === "number" && Number.isFinite(messageTimestamp) && messageTimestamp >= 0) return messageTimestamp;
     return Date.now();
+  }
+
+  /**
+   * 历史里可能存着超过协议上限的消息（例如整份日志、base64）。
+   * 校验失败会抛 ZodError 并终止进程，所以展示前按上限截断，而不是让整个会话无法打开。
+   */
+  private clampBlocks(blocks: JsonValue[]): JsonValue[] {
+    return blocks.map((block) => {
+      if (typeof block !== "object" || block === null || Array.isArray(block)) return block;
+      const record = block as Record<string, JsonValue>;
+      const text = record.text;
+      if (typeof text !== "string" || text.length <= MAX_TEXT_CHARS) return block;
+      return { ...record, text: this.clampText(text) };
+    });
+  }
+
+  private clampText(text: string): string {
+    if (text.length <= MAX_TEXT_CHARS) return text;
+    const marker = String.fromCharCode(10) + "…[已截断：原消息超过 1 MiB 上限]";
+    return text.slice(0, Math.max(0, MAX_TEXT_CHARS - marker.length)) + marker;
   }
 
   private assistantBlocks(content: unknown): JsonValue[] {
