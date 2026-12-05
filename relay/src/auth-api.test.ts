@@ -4,7 +4,7 @@ import { join } from "node:path";
 
 import { afterEach, describe, expect, it } from "vitest";
 
-import { bootstrapAccount, canonicalOwnerId, hashPassword, issueQuickToken, verifyPassword, verifyQuickToken } from "./auth-api.js";
+import { bootstrapAccount, canonicalOwnerId, generateOwnerKeypair, hashPassword, issueQuickToken, verifyPassword, verifyQuickToken } from "./auth-api.js";
 import { startRelay, type RelayHandle } from "./server.js";
 import { openRelayStore, type RelayStore } from "./store.js";
 import { decodeBase32, generateTotpSecret, otpauthUrl, totpCode, verifyTotp } from "./totp.js";
@@ -143,5 +143,35 @@ describe("quick login ticket", () => {
     expect(verifyQuickToken("secret-value", ticket, now + 61_000)).toBe(false);
     expect(verifyQuickToken("other-secret", ticket, now)).toBe(false);
     expect(verifyQuickToken("secret-value", `${now + 60_000}.deadbeef`, now)).toBe(false);
+  });
+});
+
+describe("server-side owner keypair", () => {
+  it("generates a 32-byte ed25519 pair usable as canonical owner id", () => {
+    const pair = generateOwnerKeypair();
+    expect(canonicalOwnerId(pair.publicKey)).toBe(pair.publicKey);
+    expect(Buffer.from(pair.secretKey, "base64")).toHaveLength(32);
+    expect(Buffer.from(pair.publicKey, "base64")).toHaveLength(32);
+  });
+
+  it("returns a keyPair when the client asks to generate one", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "pi-reach-gen-"));
+    const store = openRelayStore(join(dir, "relay.sqlite"));
+    const relay = await startRelay({ host: "127.0.0.1", port: 0, store, adminToken: TOKEN });
+    handles.push({ relay, store, dir });
+    store.recordSession({ sessionId: "s1", deviceId: "dev-a", endpointId: "ep-a", at: 1 });
+    bootstrapAccount(store, { PI_REACH_AUTH_USER: "pi", PI_REACH_AUTH_PASSWORD: PASSWORD, PI_REACH_AUTH_TOTP: RFC_SECRET }, Date.now());
+    process.env.PI_REACH_AUTH_TOTP_OPTIONAL = "1";
+
+    const response = await fetch(`http://127.0.0.1:${relay.port}/api/auth/login`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ username: "pi", password: PASSWORD, totp: "", generate: true }),
+    });
+    expect(response.status).toBe(200);
+    const body = await response.json() as { keyPair?: { publicKey: string } };
+    expect(body.keyPair?.publicKey).toBeDefined();
+    expect(store.listGrants("dev-a")).toEqual([body.keyPair!.publicKey]);
+    delete process.env.PI_REACH_AUTH_TOTP_OPTIONAL;
   });
 });

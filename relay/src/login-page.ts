@@ -35,7 +35,7 @@ button:disabled { opacity: .6 }
 </style>
 </head>
 <body>
-<form id="f">
+<form id="f" method="post" action="">
   <h1>Pi Reach 登录</h1>
   <p>登录后会自动授权这台浏览器，不需要再扫码配对。若还没绑定验证器，验证码留空即可。</p>
   <label for="u">账号</label>
@@ -67,7 +67,7 @@ button:disabled { opacity: .6 }
     return btoa(out);
   }
   // PWA 用 URL-safe 无 padding 存储身分，标准 base64 会让它解码失败。
-  function toB64Url(bytes) { return b64(bytes).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, ""); }
+  function toB64Url(bytes) { return b64(bytes).replace(/\\+/g, "-").replace(/\\//g, "_").replace(/=+$/, ""); }
   function toStd(value) {
     var s = String(value).replace(/-/g, "+").replace(/_/g, "/");
     return s + "=".repeat((4 - (s.length % 4)) % 4);
@@ -114,13 +114,12 @@ button:disabled { opacity: .6 }
       tx.onerror = function () { reject(tx.error); };
     });
   }
-  function ensureIdentity(db) {
+  function readIdentity(db) {
     return getAll(db, "identities").then(function (rows) {
       for (var i = 0; i < rows.length; i++) {
         if (!rows[i] || rows[i].id !== "owner") continue;
         var existing = rows[i];
         if (isUrlSafe(existing.publicKey) && isUrlSafe(existing.secretKey)) return existing;
-        // 修復舊版登入頁寫入的標準 base64，避免 PWA 讀取時拋錯。
         var fixed = {
           id: "owner",
           publicKey: toB64Url(decodeAny(existing.publicKey)),
@@ -129,18 +128,16 @@ button:disabled { opacity: .6 }
         };
         return putAll(db, "identities", [fixed]).then(function () { return fixed; });
       }
-      if (!crypto.subtle) throw new Error("此浏览器不支持 WebCrypto Ed25519，请改用 Chrome/Safari 新版");
-      return crypto.subtle.generateKey({ name: "Ed25519" }, true, ["sign", "verify"]).then(function (pair) {
-        return Promise.all([
-          crypto.subtle.exportKey("pkcs8", pair.privateKey),
-          crypto.subtle.exportKey("raw", pair.publicKey),
-        ]).then(function (keys) {
-          var seed = new Uint8Array(keys[0]).slice(-32);
-          var record = { id: "owner", publicKey: toB64Url(new Uint8Array(keys[1])), secretKey: toB64Url(seed), createdAt: Date.now() };
-          return putAll(db, "identities", [record]).then(function () { return record; });
-        });
-      });
+      return null;
     });
+  }
+  function storeKeyPair(db, keyPair) {
+    return putAll(db, "identities", [{
+      id: "owner",
+      publicKey: toB64Url(decodeAny(keyPair.publicKey)),
+      secretKey: toB64Url(decodeAny(keyPair.secretKey)),
+      createdAt: Date.now(),
+    }]);
   }
 
   // 微信/XWEB 等内建浏览器禁止在 type=password 上长按粘贴；
@@ -174,17 +171,19 @@ button:disabled { opacity: .6 }
     var db = null;
     openDb().then(function (opened) {
       db = opened;
-      return ensureIdentity(db);
+      return readIdentity(db);
     }).then(function (identity) {
+      var payload = {
+        username: document.getElementById("u").value.trim(),
+        password: document.getElementById("p").value,
+        totp: document.getElementById("totp").value,
+      };
+      if (identity) payload.ownerId = toStd(identity.publicKey);
+      else payload.generate = true;
       return fetch("/api/auth/login", {
         method: "POST",
         headers: { "content-type": "application/json" },
-        body: JSON.stringify({
-          username: document.getElementById("u").value.trim(),
-          password: document.getElementById("p").value,
-          totp: document.getElementById("totp").value,
-          ownerId: toStd(identity.publicKey),
-        }),
+        body: JSON.stringify(payload),
       }).then(function (r) { return r.json().then(function (body) { return { status: r.status, body: body }; }); });
     }).then(function (result) {
       if (result.status !== 200) {
@@ -196,9 +195,10 @@ button:disabled { opacity: .6 }
       }
       var devices = result.body.devices || [];
       var now = new Date().toISOString();
-      return putAll(db, "devices", devices.map(function (deviceId) {
+      var seed = result.body.keyPair ? storeKeyPair(db, result.body.keyPair) : Promise.resolve();
+      return seed.then(function () { return putAll(db, "devices", devices.map(function (deviceId) {
         return { id: encodeURIComponent(deviceId), deviceId: deviceId, relayUrl: "wss://pr-relay.cypilu.cloud:8443", pairedAt: now };
-      })).then(function () {
+      })); }).then(function () {
         db.close();
         setMsg("登录成功，正在进入…", "ok");
         location.href = "/app";
@@ -225,13 +225,14 @@ export function renderQuick(): string {
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Pi Reach · 一键登录</title>
+<title>Pi Reach · 一鍵登入</title>
 <style>
 :root { color-scheme: dark }
 body { margin: 0; min-height: 100vh; display: flex; align-items: center; justify-content: center; background: #0f1115; color: #e6e8ee; font: 15px/1.6 system-ui, -apple-system, "Segoe UI", sans-serif; padding: 24px }
 .box { max-width: 320px; text-align: center }
 h1 { font-size: 17px; margin: 0 0 10px }
 p { color: #9aa3b2; font-size: 13px; margin: 0 }
+a.go { display: inline-block; margin-top: 16px; padding: 11px 16px; border-radius: 10px; border: 1px solid #3b6ea8; background: #1b3350; color: inherit; text-decoration: none }
 .err { color: #ef6b6b }
 .ok { color: #46c07a }
 </style>
@@ -239,25 +240,46 @@ p { color: #9aa3b2; font-size: 13px; margin: 0 }
 <body>
 <div class="box">
   <h1>Pi Reach</h1>
-  <p id="m">正在登录…</p>
+  <p id="m">正在登入…</p>
 </div>
 <script>
 (function () {
   var message = document.getElementById("m");
-  function set(text, cls) { message.textContent = text; message.className = cls || ""; }
+  function say(text, kind) { message.textContent = text; message.className = kind || ""; }
+  function addAppLink() {
+    var a = document.createElement("a");
+    a.className = "go";
+    a.href = "/app";
+    a.textContent = "開啟 Pi Reach";
+    message.appendChild(document.createElement("br"));
+    message.appendChild(a);
+  }
   function b64(bytes) {
     var out = "";
     for (var i = 0; i < bytes.length; i++) out += String.fromCharCode(bytes[i]);
     return btoa(out);
   }
-  function toB64Url(bytes) { return b64(bytes).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, ""); }
-  function toStd(value) {
-    var s = String(value).replace(/-/g, "+").replace(/_/g, "/");
-    return s + "=".repeat((4 - (s.length % 4)) % 4);
+  function b64url(bytes) {
+    var out = b64(bytes).split("+").join("-").split("/").join("_");
+    while (out.slice(-1) === "=") out = out.slice(0, -1);
+    return out;
+  }
+  function std(value) {
+    var out = String(value).split("-").join("+").split("_").join("/");
+    while (out.length % 4 !== 0) out += "=";
+    return out;
+  }
+  function bytes(value) {
+    var raw = atob(std(value));
+    var out = new Uint8Array(raw.length);
+    for (var i = 0; i < raw.length; i++) out[i] = raw.charCodeAt(i);
+    return out;
   }
   function openDb() {
     return new Promise(function (resolve, reject) {
       var req = indexedDB.open("pi-reach");
+      var settled = false;
+      var timer = setTimeout(function () { if (!settled) { settled = true; reject(new Error("IndexedDB 逾時")); } }, 4000);
       req.onupgradeneeded = function () {
         var db = req.result;
         if (!db.objectStoreNames.contains("identities")) db.createObjectStore("identities", { keyPath: "id" }).createIndex("publicKey", "publicKey");
@@ -269,8 +291,9 @@ p { color: #9aa3b2; font-size: 13px; margin: 0 }
         }
         if (!db.objectStoreNames.contains("settings")) db.createObjectStore("settings", { keyPath: "key" });
       };
-      req.onsuccess = function () { resolve(req.result); };
-      req.onerror = function () { reject(req.error || new Error("db")); };
+      req.onsuccess = function () { if (settled) return; settled = true; clearTimeout(timer); resolve(req.result); };
+      req.onerror = function () { if (settled) return; settled = true; clearTimeout(timer); reject(req.error || new Error("IndexedDB 失敗")); };
+      req.onblocked = function () { if (settled) return; settled = true; clearTimeout(timer); reject(new Error("IndexedDB 被封鎖")); };
     });
   }
   function getAll(db, store) {
@@ -290,50 +313,56 @@ p { color: #9aa3b2; font-size: 13px; margin: 0 }
       tx.onerror = function () { reject(tx.error); };
     });
   }
-  function ensureIdentity(db) {
-    return getAll(db, "identities").then(function (rows) {
-      for (var i = 0; i < rows.length; i++) {
-        if (rows[i] && rows[i].id === "owner" && rows[i].publicKey && rows[i].secretKey) return rows[i];
-      }
-      if (!crypto.subtle) throw new Error("此浏览器不支持 WebCrypto Ed25519");
-      return crypto.subtle.generateKey({ name: "Ed25519" }, true, ["sign", "verify"]).then(function (pair) {
-        return Promise.all([crypto.subtle.exportKey("pkcs8", pair.privateKey), crypto.subtle.exportKey("raw", pair.publicKey)]).then(function (keys) {
-          var record = { id: "owner", publicKey: toB64Url(new Uint8Array(keys[1])), secretKey: toB64Url(new Uint8Array(keys[0]).slice(-32)), createdAt: Date.now() };
-          return putAll(db, "identities", [record]).then(function () { return record; });
-        });
-      });
-    });
+
+  var ticket = "";
+  var parts = (location.search || "").slice(1).split("&");
+  for (var i = 0; i < parts.length; i++) {
+    if (parts[i].indexOf("k=") === 0) ticket = decodeURIComponent(parts[i].slice(2));
   }
+  if (!ticket) { say("連結缺少票據，請重新產生。", "err"); return; }
 
-  var match = /[?&]k=([^&]+)/.exec(location.search || "");
-  if (!match) { set("链接缺少票据，请重新生成。", "err"); return; }
-  var ticket = decodeURIComponent(match[1]).replace(/\s+/g, "+");
   var db = null;
-
-  openDb().then(function (opened) { db = opened; return ensureIdentity(db); })
-    .then(function (identity) {
-      return fetch("/api/auth/quick", {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({ token: ticket, ownerId: toStd(identity.publicKey) }),
-      }).then(function (r) { return r.json().then(function (body) { return { status: r.status, body: body }; }); });
-    })
-    .then(function (result) {
-      if (result.status !== 200) throw new Error(result.body && result.body.error === "invalid_ticket" ? "票据过期或无效，请重新生成" : "登录失败（" + result.status + "）");
-      var devices = result.body.devices || [];
-      var now = new Date().toISOString();
+  openDb().then(function (opened) {
+    db = opened;
+    return getAll(db, "identities");
+  }).then(function (rows) {
+    var identity = null;
+    for (var i = 0; i < rows.length; i++) {
+      if (rows[i] && rows[i].id === "owner" && rows[i].publicKey && rows[i].secretKey) identity = rows[i];
+    }
+    var payload = { token: ticket };
+    if (identity) payload.ownerId = std(identity.publicKey);
+    else payload.generate = true;
+    return fetch("/api/auth/quick", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(payload),
+    }).then(function (r) {
+      return r.json().then(function (body) { return { status: r.status, body: body }; });
+    });
+  }).then(function (result) {
+    if (result.status !== 200) {
+      throw new Error(result.body && result.body.error === "invalid_ticket" ? "票據過期或無效，請重新產生" : "登入失敗（" + result.status + "）");
+    }
+    var devices = result.body.devices || [];
+    var now = new Date().toISOString();
+    var seed = result.body.keyPair
+      ? putAll(db, "identities", [{ id: "owner", publicKey: b64url(bytes(result.body.keyPair.publicKey)), secretKey: b64url(bytes(result.body.keyPair.secretKey)), createdAt: Date.now() }])
+      : Promise.resolve();
+    return seed.then(function () {
       return putAll(db, "devices", devices.map(function (deviceId) {
         return { id: encodeURIComponent(deviceId), deviceId: deviceId, relayUrl: "wss://pr-relay.cypilu.cloud:8443", pairedAt: now };
-      })).then(function () {
-        db.close();
-        set("登录成功，正在进入…", "ok");
-        location.href = "/app";
-      });
-    })
-    .catch(function (error) {
-      if (db) { try { db.close(); } catch (e) {} }
-      set(error.message || "登录失败", "err");
+      }));
+    }).then(function () {
+      db.close();
+      say("登入成功，正在進入…", "ok");
+      location.href = "/app";
     });
+  }).catch(function (error) {
+    if (db) { try { db.close(); } catch (e) {} }
+    say(error && error.message ? error.message : "登入失敗", "err");
+    addAppLink();
+  });
 })();
 </script>
 </body>

@@ -1,4 +1,4 @@
-import { createHash, createHmac, randomBytes, scryptSync, timingSafeEqual } from "node:crypto";
+import { createHash, createHmac, generateKeyPairSync, randomBytes, scryptSync, timingSafeEqual } from "node:crypto";
 import type { IncomingMessage, ServerResponse } from "node:http";
 
 import { generateTotpSecret, otpauthUrl, verifyTotp } from "./totp.js";
@@ -10,6 +10,21 @@ import type { RelayStore } from "./store.js";
  * 2) 把当前浏览器的 Owner 公钥登记到该账号，并对索引里所有电脑下发 owner_grant
  *    —— 这样就不需要扫码配对了。
  */
+
+/**
+ * 在服务端生成 Owner 金钥：很多内建浏览器（微信 XWEB、旧 WebView）没有
+ * WebCrypto Ed25519，页内无法建身分。服务端生成并随登录返回，客户端只负责存储。
+ * 密钥经 TLS 传输，与「Relay 可读明文」的既有信任模型一致。
+ */
+export function generateOwnerKeypair(): { publicKey: string; secretKey: string } {
+  const { publicKey, privateKey } = generateKeyPairSync("ed25519");
+  const spki = publicKey.export({ format: "der", type: "spki" });
+  const pkcs8 = privateKey.export({ format: "der", type: "pkcs8" });
+  return {
+    publicKey: spki.subarray(spki.length - 32).toString("base64"),
+    secretKey: pkcs8.subarray(pkcs8.length - 32).toString("base64"),
+  };
+}
 
 export const AUTH_COOKIE = "pi_auth";
 export const AUTH_TTL_MS = 30 * 24 * 60 * 60 * 1000;
@@ -53,7 +68,9 @@ export function createAuthApi(config: AuthApiConfig): AuthApi {
         void readJson(request).then((body) => {
           const record = body !== null && typeof body === "object" ? body as Record<string, unknown> : {};
           const token = typeof record.token === "string" ? record.token : "";
-          const canonicalOwner = canonicalOwnerId(typeof record.ownerId === "string" ? record.ownerId : "");
+          const provided = canonicalOwnerId(typeof record.ownerId === "string" ? record.ownerId : "");
+          const generated = provided === undefined && record.generate === true ? generateOwnerKeypair() : undefined;
+          const canonicalOwner = provided ?? canonicalOwnerId(generated?.publicKey ?? "");
           if (canonicalOwner === undefined || token === "") { respond(response, 400, { error: "invalid_request" }); return; }
           const user = config.store.listAuthUsers()[0];
           const secret = (process.env.PI_REACH_QUICK_SECRET ?? "").trim();
@@ -70,7 +87,7 @@ export function createAuthApi(config: AuthApiConfig): AuthApi {
             config.store.addGrant(deviceId, canonicalOwner, issuedAt);
             config.grantOwner(deviceId, canonicalOwner);
           }
-          respond(response, 200, { ok: true, username: user, devices }, {
+          respond(response, 200, { ok: true, username: user, devices, ...(generated ? { keyPair: generated } : {}) }, {
             "set-cookie": `${AUTH_COOKIE}=${sessionToken}; Path=/; Max-Age=${Math.floor(AUTH_TTL_MS / 1000)}; HttpOnly; Secure; SameSite=Lax`,
           });
         }).catch(() => respond(response, 400, { error: "invalid_body" }));
@@ -88,6 +105,7 @@ export function createAuthApi(config: AuthApiConfig): AuthApi {
           const password = typeof record.password === "string" ? record.password : "";
           const totp = typeof record.totp === "string" ? record.totp : "";
           const ownerId = typeof record.ownerId === "string" ? record.ownerId : "";
+          const wantGenerate = record.generate === true;
 
           // TOTP 可以暂时关闭（PI_REACH_AUTH_TOTP_OPTIONAL=1）：留空即只校验密码。
           const totpOptional = (process.env.PI_REACH_AUTH_TOTP_OPTIONAL ?? "") === "1";
@@ -104,7 +122,9 @@ export function createAuthApi(config: AuthApiConfig): AuthApi {
             return;
           }
           // 浏览器可能给 base64url（PWA 就是这样存身份），统一规范化成标准 base64。
-          const canonicalOwner = canonicalOwnerId(ownerId);
+          const provided = canonicalOwnerId(ownerId);
+          const generated = provided === undefined && wantGenerate ? generateOwnerKeypair() : undefined;
+          const canonicalOwner = provided ?? canonicalOwnerId(generated?.publicKey ?? "");
           if (canonicalOwner === undefined) {
             respond(response, 400, { error: "invalid_owner" });
             return;
@@ -129,7 +149,7 @@ export function createAuthApi(config: AuthApiConfig): AuthApi {
             config.grantOwner(deviceId, canonicalOwner);
           }
 
-          respond(response, 200, { ok: true, username, devices }, {
+          respond(response, 200, { ok: true, username, devices, ...(generated ? { keyPair: generated } : {}) }, {
             "set-cookie": `${AUTH_COOKIE}=${token}; Path=/; Max-Age=${Math.floor(AUTH_TTL_MS / 1000)}; HttpOnly; Secure; SameSite=Lax`,
           });
         }).catch(() => respond(response, 400, { error: "invalid_body" }));

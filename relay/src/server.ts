@@ -516,14 +516,18 @@ class ConnectionBudget {
 function handleHttp(request: IncomingMessage, response: ServerResponse, admin: AdminApi | undefined, auth: AuthApi | undefined): void {
   // 登录相关接口必须先于管理 API：它们自带会话 Cookie 校验，不依赖 Bearer token。
   if (auth?.handle(request, response) === true) return;
-  if (request.method === "GET" && (pathname(request.url) === "/login" || pathname(request.url) === "/quick")) {
-    const page = pathname(request.url) === "/quick" ? renderQuick() : renderLogin();
+  const pagePath = pathname(request.url);
+  if (request.method === "GET" && (pagePath === "/login" || pagePath === "/quick" || pagePath === "/q")) {
+    // /q 是 /quick 的别名：部分内建浏览器会按路径缓存旧页面，换个路径就能拿到最新内容。
+    const page = pagePath === "/login" ? renderLogin() : renderQuick();
     response.writeHead(200, {
       "content-type": "text/html; charset=utf-8",
       "content-length": String(Buffer.byteLength(page)),
-      "cache-control": "no-store",
       "content-security-policy": "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'",
       "x-content-type-options": "nosniff",
+      "cache-control": "no-store, no-cache, must-revalidate, max-age=0",
+      "pragma": "no-cache",
+      "expires": "0",
     });
     response.end(page);
     return;
