@@ -1,0 +1,671 @@
+import { AsyncLocalStorage } from "node:async_hooks";
+import { randomUUID } from "node:crypto";
+import { MarkerSchemaV2, TimelineEventSchema } from "../protocol/v2/index.js";
+import { MAX_TEXT_CHARS } from "../vendor/protocol/session/index.js";
+import { attachmentRecords, attachmentDisplayBlocks, userContentBlocks } from "./attachment_content.js";
+import { partialDeltaChunks } from "./partial_delta.js";
+import { TimelinePublications } from "./publication.js";
+import { isRunEndMarker, runEndEvent, runEndMarker, runEndStatus } from "./run_end.js";
+import { sequenceTimelineProjections } from "./sequence.js";
+import { SteerCorrelations } from "./steer_correlations.js";
+import { recoverToolCalls, ToolLifecycleTracker, toolPartial, toolTimelineEvent } from "./tool_lifecycle.js";
+import { systemTimelineEvent } from "./system_event.js";
+import { preparingCall, ToolPreparation } from "./tool_preparation.js";
+import { collectPublications } from "../files/publications.js";
+import { previewContent, toolDetailStore } from "./tool_detail_store.js";
+import { sessionToolDetails } from "./tool_detail_source.js";
+import { toolDetailResult } from "./tool_detail_result.js";
+export const TIMELINE_MARKER = "pi-reach:timeline-v2";
+function isMessageMarker(marker) {
+    return marker.kind === "user" || marker.kind === "assistant" || marker.kind === "tool" || marker.kind === "provider_error";
+}
+export class TimelineRuntime {
+    correlations = new AsyncLocalStorage();
+    messageCorrelations = new WeakMap();
+    steers = new SteerCorrelations();
+    /** 已有用户消息开始的 ALS 关联；之后同一 ALS 下开始的用户消息来自本轮插入或终端输入。 */
+    startedUserCorrelations = new WeakSet();
+    pending = new WeakMap();
+    pendingByRole = {
+        user: [],
+        assistant: [],
+        toolResult: [],
+    };
+    publications;
+    toolAssociations = new ToolLifecycleTracker(() => this.sessionCwd());
+    toolPreparation = new ToolPreparation(call => this.publishPreparing(call));
+    preparingContext = new Map();
+    detailPrefix = `${randomUUID()}:`;
+    toolPartialWatermarks = new WeakMap();
+    sessionManager = null;
+    epoch = 0;
+    activeGroupId = null;
+    active = false;
+    onStarted;
+    onPartial;
+    prepareStarted;
+    constructor(options = {}) {
+        this.onStarted = options.onStarted;
+        this.prepareStarted = options.prepareStarted;
+        this.onPartial = options.onPartial;
+        this.publications = new TimelinePublications((event, correlation) => {
+            options.onPublished?.(event, correlation);
+            if (event.kind === "tool") {
+                this.toolAssociations.complete(event.tool_call_id, "tool_ref" in event ? event.tool_ref : undefined);
+                if ("tool_ref" in event) {
+                    const preparing = this.preparingContext.get(event.tool_call_id);
+                    if (preparing?.callEntryId === event.tool_ref.call_entry_id)
+                        this.toolPreparation.close(event.tool_call_id);
+                    toolDetailStore.remove(this.detailKey(event.tool_ref));
+                }
+            }
+        });
+    }
+    attach(sessionManager) {
+        if (this.sessionManager === sessionManager)
+            return;
+        this.sessionManager = sessionManager;
+        this.resetState();
+    }
+    resetSession(sessionManager) {
+        this.sessionManager = sessionManager;
+        this.resetState();
+    }
+    resetState() {
+        this.epoch = 0;
+        this.activeGroupId = null;
+        this.active = false;
+        this.publications.reset();
+        this.pendingByRole.user = [];
+        this.pendingByRole.assistant = [];
+        this.pendingByRole.toolResult = [];
+        this.clearPreparation();
+        this.steers.clear();
+    }
+    get sessionId() {
+        return this.sessionManager?.getSessionId() ?? null;
+    }
+    /** 会话头记录的工作目录；工具摘要据此显示相对路径。 */
+    sessionCwd(manager = this.sessionManager) {
+        return manager?.getCwd();
+    }
+    get leafId() {
+        const leafId = this.sessionManager?.getLeafId();
+        return leafId ?? null;
+    }
+    get currentEpoch() {
+        return this.epoch;
+    }
+    get currentGroupId() {
+        return this.activeGroupId;
+    }
+    getPublishedEvents() {
+        return this.publications.events();
+    }
+    getCorrelation(message) {
+        return this.messageCorrelations.get(message);
+    }
+    publishSessionEntry(entry, sessionManager) {
+        this.attach(sessionManager);
+        const event = this.recover(sessionManager).find((candidate) => candidate.event_id === entry.id) ?? null;
+        if (!event)
+            return null;
+        this.publications.publish(event, { origin: "unknown", delivery: "unknown" });
+        return event;
+    }
+    runWithCorrelation(correlation, callback) {
+        return this.correlations.run(correlation, callback);
+    }
+    /** 登记即将以 steer 投递的用户消息；其 message_start 不在本次调用的 ALS 范围内。 */
+    canExpectSteer() {
+        return this.steers.hasCapacity();
+    }
+    expectSteer(content, correlation) {
+        return this.steers.expect(content, correlation);
+    }
+    /** SDK 同步拒绝 steer 时撤销登记，避免遗留登记被后续相同内容的消息取走。 */
+    discardSteer(correlation) {
+        this.steers.discard(correlation);
+    }
+    currentCorrelation() {
+        return this.correlations.getStore();
+    }
+    onAgentStart() {
+        this.epoch += 1;
+        this.active = true;
+        this.activeGroupId = null;
+    }
+    /** SDK 的 turn_end 发生在本轮消息持久化之后，接管异步 message_end 尚未完成的发布。 */
+    onTurnEnd(sessionManager) {
+        if (this.sessionManager !== sessionManager)
+            return;
+        this.deferConfirmedFiles(sessionManager);
+        this.publications.flush(() => this.recoverForPublication(sessionManager));
+    }
+    /** 为本次运行的组写入 run_end marker，并在同组正式消息发布之后推送。 */
+    onAgentEnd(messages) {
+        const sessionManager = this.sessionManager;
+        if (sessionManager)
+            this.deferConfirmedFiles(sessionManager);
+        if (this.activeGroupId && sessionManager) {
+            const markerId = sessionManager.appendCustomEntry(TIMELINE_MARKER, runEndMarker(this.activeGroupId, runEndStatus(messages)));
+            this.publishWhenVisible(sessionManager, markerId, { origin: "unknown", delivery: "unknown" });
+        }
+        this.active = false;
+        this.activeGroupId = null;
+        this.pendingByRole.user = [];
+        this.pendingByRole.assistant = [];
+        this.pendingByRole.toolResult = [];
+        this.clearPreparation();
+    }
+    clearPreparation() {
+        this.toolAssociations.clear();
+        toolDetailStore.clearPrefix(this.detailPrefix);
+        this.toolPreparation.clear();
+        this.preparingContext.clear();
+    }
+    onMessageStart(message, sessionManager) {
+        this.attach(sessionManager);
+        this.deferConfirmedFiles(sessionManager);
+        const record = this.asMessageRecord(message);
+        if (!record)
+            return null;
+        if (!this.active) {
+            this.onAgentStart();
+        }
+        const correlation = this.correlationFor(message);
+        const groupId = this.activeGroupId ?? randomUUID();
+        this.activeGroupId = groupId;
+        const markerData = this.buildMarker(record.role, groupId, correlation);
+        const markerId = sessionManager.appendCustomEntry(TIMELINE_MARKER, markerData);
+        if (!isMessageMarker(markerData))
+            return null;
+        const marker = { ...markerData, event_id: markerId };
+        const objectMessage = message;
+        this.messageCorrelations.set(objectMessage, correlation);
+        const pending = { message: objectMessage, role: record.role, marker, correlation, identity: this.messageIdentity(record) };
+        this.pending.set(objectMessage, pending);
+        this.pendingByRole[record.role].push(pending);
+        let started = {
+            eventId: markerId,
+            groupId,
+            role: record.role,
+            correlation: { ...correlation },
+            blocks: record.role === "user" ? userContentBlocks(record.content) : [],
+        };
+        started = this.prepareStarted?.(started, sessionManager, this) ?? started;
+        this.onStarted?.(started);
+        return started;
+    }
+    onMessageUpdate(event, sessionManager) {
+        if (this.sessionManager !== sessionManager || this.messageRole(event.message) !== "assistant")
+            return;
+        const pending = this.findPending(event.message, "assistant");
+        if (!pending)
+            return;
+        const update = event.assistantMessageEvent;
+        // 正式 blocks 会移除 toolCall；流式 ID 使用同一投影索引，避免完成时重建正文节点。
+        const contentIndex = "contentIndex" in update ? this.assistantBlocks(update.partial.content.slice(0, update.contentIndex)).length : 0;
+        if (update.type === "text_start") {
+            this.publishPartial(pending, "assistant", contentIndex, "running");
+        }
+        else if (update.type === "thinking_start") {
+            this.publishPartial(pending, "thinking", contentIndex, "running");
+        }
+        else if (update.type === "text_delta" && update.delta) {
+            this.publishPartial(pending, "assistant", contentIndex, "delta", update.delta);
+        }
+        else if (update.type === "thinking_delta" && update.delta) {
+            this.publishPartial(pending, "thinking", contentIndex, "delta", update.delta);
+        }
+        else if (update.type === "toolcall_start" || update.type === "toolcall_delta") {
+            const call = preparingCall(update.partial.content[update.contentIndex], this.sessionCwd());
+            if (call)
+                this.prepareTool(pending, call, false, update.partial.content[update.contentIndex].arguments);
+        }
+        else if (update.type === "toolcall_end") {
+            this.toolAssociations.indexAssistantContent([update.toolCall], {
+                groupId: pending.marker.group_id,
+                callEntryId: pending.marker.event_id,
+                correlation: { ...pending.correlation },
+            });
+            const call = preparingCall(update.toolCall, this.sessionCwd());
+            if (call)
+                this.prepareTool(pending, call, true, update.toolCall.arguments);
+        }
+    }
+    /** 模型仍在生成调用：以准备中 partial 提前显示工具行，执行开始后由同一 partial_id 原位转为运行。 */
+    prepareTool(pending, call, final = false, args) {
+        const previous = this.preparingContext.get(call.id);
+        if (previous && previous.callEntryId !== pending.marker.event_id)
+            this.toolPreparation.reopen(call.id);
+        if (this.toolPreparation.isClosed(call.id))
+            return;
+        this.preparingContext.set(call.id, { groupId: pending.marker.group_id, callEntryId: pending.marker.event_id, correlation: { ...pending.correlation } });
+        const ref = { call_entry_id: pending.marker.event_id, tool_call_id: call.id };
+        toolDetailStore.put(this.detailKey(ref), previewContent({ tool_ref: ref, tool: call.tool, status: "preparing" }, args));
+        this.toolPreparation.update(call, final);
+    }
+    publishPreparing(call) {
+        const context = this.preparingContext.get(call.id);
+        const sessionId = this.sessionId;
+        if (!context || !sessionId)
+            return;
+        const toolRef = { call_entry_id: context.callEntryId, tool_call_id: call.id };
+        const partial = toolPartial(call.id, { ...context, tool: call.tool, summary: call.summary, toolRef }, { sessionId, leafId: this.leafId }, undefined, true);
+        if (partial)
+            this.onPartial?.(partial, { ...context.correlation });
+    }
+    onMessageEnd(message, sessionManager) {
+        this.attach(sessionManager);
+        if (typeof message !== "object" || message === null)
+            return;
+        const objectMessage = message;
+        const role = this.messageRole(message);
+        const pending = role ? this.findPending(message, role) : undefined;
+        if (!pending)
+            return;
+        if (pending.role === "assistant") {
+            this.toolPreparation.settle();
+            this.toolAssociations.indexAssistantContent(this.asMessageRecord(message)?.content, {
+                groupId: pending.marker.group_id,
+                callEntryId: pending.marker.event_id,
+                correlation: { ...pending.correlation },
+            });
+        }
+        this.pending.delete(pending.message);
+        this.pending.delete(objectMessage);
+        this.pendingByRole[pending.role] = this.pendingByRole[pending.role].filter((candidate) => candidate !== pending);
+        this.publishWhenVisible(sessionManager, pending.marker.event_id, pending.correlation);
+        // message_end 在 SDK 写盘前触发；下轮任务只读核验，turn_end 兜底晚结束的扩展 handler。
+        setImmediate(() => {
+            if (this.sessionManager === sessionManager)
+                this.deferConfirmedFiles(sessionManager);
+        });
+    }
+    deferConfirmedFiles(manager) {
+        const published = new Set(this.publications.events().map((event) => event.event_id));
+        for (const id of collectPublications(manager).keys()) {
+            if (!published.has(id))
+                this.publishWhenVisible(manager, id, { origin: "unknown", delivery: "unknown" });
+        }
+    }
+    appendDeferredCustom(sessionManager, customType, data) {
+        this.attach(sessionManager);
+        const id = sessionManager.appendCustomEntry(customType, data);
+        this.publishWhenVisible(sessionManager, id, { origin: "unknown", delivery: "unknown" });
+        return id;
+    }
+    /**
+     * 只对仍可能补齐目标的 marker 保留 cutoff：被下一 marker、硬边界或角色不符终止的 marker
+     * 不会再补齐，继续挡住后续正式事件只会让已可见内容永久滞后。
+     */
+    recoverForPublication(manager) {
+        const events = this.recover(manager);
+        const visible = new Set(events.map((event) => event.event_id));
+        const branch = manager.getBranch();
+        const cutoff = this.publicationCutoff(branch, visible);
+        if (cutoff < 0)
+            return events;
+        const before = new Set(branch.slice(0, cutoff).map((entry) => entry.id));
+        const files = collectPublications(manager);
+        return events.filter((event) => files.has(event.event_id)
+            ? files.get(event.event_id).branchPosition < cutoff
+            : before.has(event.event_id));
+    }
+    publicationCutoff(branch, visible) {
+        for (let index = 0; index < branch.length; index += 1) {
+            const entry = branch[index];
+            if (entry.type !== "custom" || entry.customType !== TIMELINE_MARKER)
+                continue;
+            const marker = this.parseMarker(entry.data);
+            if (!marker || !isMessageMarker(marker) || visible.has(entry.id))
+                continue;
+            const scan = this.scanTargetAfterMarker(branch, index, this.roleForMarker(marker));
+            // 扫描到目标却未能投影时同样保留门槛：不能把“未恢复”一律当成可放行。
+            if (scan.status !== "orphaned")
+                return index;
+        }
+        return -1;
+    }
+    publishWhenVisible(sessionManager, markerId, correlation) {
+        this.publications.defer(markerId, correlation, () => this.sessionManager === sessionManager ? this.recoverForPublication(sessionManager) : [], () => this.sessionManager === sessionManager && sessionManager.getBranch().some((entry) => entry.type === "custom"
+            && entry.id === markerId));
+    }
+    onToolExecutionStart(event, sessionManager) {
+        if (this.sessionManager !== sessionManager || !this.active)
+            return;
+        const preparing = this.preparingContext.get(event.toolCallId);
+        const fallback = this.activeGroupId && preparing ? {
+            groupId: this.activeGroupId,
+            callEntryId: preparing.callEntryId,
+            correlation: this.currentCorrelation() ?? { origin: "unknown", delivery: "unknown" },
+        } : undefined;
+        this.toolPreparation.close(event.toolCallId);
+        const association = this.toolAssociations.start(event.toolCallId, event.toolName, event.args, fallback);
+        if (association)
+            toolDetailStore.put(this.detailKey(association.toolRef), previewContent({ tool_ref: association.toolRef, tool: association.tool, status: "running" }, event.args));
+        this.publishToolPartial(event.toolCallId);
+    }
+    onToolExecutionUpdate(event, sessionManager) {
+        if (this.sessionManager !== sessionManager || !this.active)
+            return;
+        this.publishToolPartial(event.toolCallId, event.partialResult);
+    }
+    onToolExecutionEnd(event, sessionManager) {
+        if (this.sessionManager !== sessionManager || !this.active)
+            return;
+        this.publishToolPartial(event.toolCallId, event.result);
+    }
+    publishToolPartial(toolCallId, result) {
+        const association = this.toolAssociations.get(toolCallId);
+        const sessionId = this.sessionId;
+        const leafId = this.leafId;
+        if (!association || !sessionId)
+            return;
+        if (result !== undefined) {
+            const previous = toolDetailStore.get(this.detailKey(association.toolRef));
+            toolDetailStore.put(this.detailKey(association.toolRef), previewContent({ tool_ref: association.toolRef, tool: association.tool, status: "running" }, previous?.args ?? "[preview unavailable]", toolDetailResult(association.tool, result)));
+        }
+        const partial = toolPartial(toolCallId, association, { sessionId, leafId }, result);
+        const previous = this.toolPartialWatermarks.get(association);
+        // 输出变化已走独立详情快照；摘要状态未变时不再向所有页面重复广播。
+        if (previous?.leafId === leafId && previous.status === partial.status)
+            return;
+        this.toolPartialWatermarks.set(association, { leafId, status: partial.status });
+        this.onPartial?.(partial, { ...association.correlation });
+    }
+    detailKey(ref) { return this.detailPrefix + JSON.stringify([this.sessionId, ref.call_entry_id, ref.tool_call_id]); }
+    details(ref, groupId) {
+        const manager = this.sessionManager;
+        if (!manager)
+            return { code: "unavailable", terminal: true };
+        const active = this.toolAssociations.find(ref);
+        const preparing = this.preparingContext.get(ref.tool_call_id);
+        const isPreparing = preparing?.callEntryId === ref.call_entry_id && preparing.groupId === groupId
+            && !this.toolPreparation.isClosed(ref.tool_call_id);
+        // 高频预览不重建历史；正式发布会移除运行关联，随后才从原生记录读取最终内容。
+        if (active?.groupId === groupId || isPreparing) {
+            if (!manager.getBranch().some((entry) => entry.id === ref.call_entry_id))
+                return { code: "not_found", terminal: true };
+            const preview = toolDetailStore.get(this.detailKey(ref));
+            return preview ? { content: preview } : { code: "unavailable", terminal: !this.active };
+        }
+        const event = this.recover(manager).find((event) => event.kind === "tool" && "tool_ref" in event
+            && event.tool_ref.call_entry_id === ref.call_entry_id && event.tool_ref.tool_call_id === ref.tool_call_id && event.group_id === groupId);
+        if (!event)
+            return { code: "not_found", terminal: true };
+        const final = sessionToolDetails(manager, ref);
+        return "content" in final ? final : { ...final, terminal: true };
+    }
+    recover(sessionManager) {
+        this.attach(sessionManager);
+        const branch = sessionManager.getBranch();
+        const legacyGroup = `legacy:${sessionManager.getSessionId()}`;
+        const recoveryTools = recoverToolCalls(branch, this.sessionCwd(sessionManager));
+        const attachmentMessages = attachmentRecords(sessionManager);
+        const files = collectPublications(sessionManager);
+        const positions = new Map(branch.map((entry, index) => [entry.id, index]));
+        const matched = new Set();
+        const recovered = [];
+        for (let index = 0; index < branch.length; index += 1) {
+            const entry = branch[index];
+            if (entry.type !== "custom" || entry.customType !== TIMELINE_MARKER)
+                continue;
+            const markerData = this.parseMarker(entry.data);
+            if (markerData && isRunEndMarker(markerData)) {
+                const base = { event_id: entry.id, session_id: sessionManager.getSessionId(), leaf_id: sessionManager.getLeafId() ?? null, timestamp: this.timestamp(entry.timestamp) };
+                recovered.push({ event: runEndEvent(markerData, base), branchPosition: index });
+                continue;
+            }
+            if (!markerData || !isMessageMarker(markerData))
+                continue;
+            const marker = { ...markerData, event_id: entry.id };
+            const scan = this.scanTargetAfterMarker(branch, index, this.roleForMarker(marker));
+            if (scan.status !== "matched")
+                continue;
+            const target = scan.entry;
+            matched.add(target.id);
+            const event = this.toTimelineEvent(target, marker, this.correlationFromMarker(marker), sessionManager, recoveryTools.get(target.id), attachmentMessages.get(marker.event_id));
+            if (event)
+                recovered.push({ event, branchPosition: positions.get(target.id) });
+        }
+        for (const [branchPosition, entry] of branch.entries()) {
+            let event = null;
+            if (entry.type === "message" && !matched.has(entry.id)) {
+                const role = this.messageRole(entry.message);
+                if (role) {
+                    const marker = role === "user"
+                        ? { version: 2, event_id: entry.id, group_id: legacyGroup, kind: "user", origin: "unknown", delivery: "unknown" }
+                        : { version: 2, event_id: entry.id, group_id: legacyGroup, kind: role === "assistant" ? "assistant" : "tool" };
+                    event = this.toTimelineEvent(entry, marker, this.correlationFromMarker(marker), sessionManager, recoveryTools.get(entry.id), attachmentMessages.get(marker.event_id));
+                }
+            }
+            else if (entry.type !== "message") {
+                event = systemTimelineEvent(entry, sessionManager, this.timestamp(entry.timestamp), TIMELINE_MARKER, files.get(entry.id));
+            }
+            if (event)
+                recovered.push({ event, branchPosition: files.get(entry.id)?.branchPosition ?? branchPosition });
+        }
+        return sequenceTimelineProjections(recovered);
+    }
+    findPending(message, role) {
+        if (typeof message !== "object" || message === null)
+            return undefined;
+        const direct = this.pending.get(message);
+        if (direct?.role === role && this.pendingByRole[role].includes(direct))
+            return direct;
+        const record = this.asMessageRecord(message);
+        const identity = record ? this.messageIdentity(record) : null;
+        if (!identity)
+            return undefined;
+        return this.pendingByRole[role].find((candidate) => candidate.identity === identity);
+    }
+    messageIdentity(message) {
+        if (typeof message.timestamp !== "number" || !Number.isFinite(message.timestamp))
+            return null;
+        return [message.role, message.timestamp, message.api ?? "", message.provider ?? "", message.model ?? ""].join(":");
+    }
+    publishPartial(pending, kind, contentIndex, status, delta) {
+        const sessionId = this.sessionId;
+        const leafId = this.leafId;
+        const groupId = pending.marker.group_id;
+        if (!sessionId || !groupId)
+            return;
+        const publish = (chunk) => {
+            const partial = {
+                protocol_version: 2,
+                type: "timeline_partial",
+                session_id: sessionId,
+                leaf_id: leafId,
+                group_id: groupId,
+                partial_id: `${pending.marker.event_id}:${kind}:${contentIndex}`,
+                kind,
+                status,
+                ...(chunk === undefined ? {} : { delta: chunk }),
+            };
+            this.onPartial?.(partial, { ...pending.correlation });
+        };
+        if (delta === undefined) {
+            publish();
+            return;
+        }
+        for (const chunk of partialDeltaChunks(delta))
+            publish(chunk);
+    }
+    correlationFor(message) {
+        const existing = this.currentCorrelation();
+        if (this.asMessageRecord(message)?.role === "user") {
+            // 新请求在自身 ALS 内开始时以它为准，并撤销其 steer 登记（空闲时 steer 会立即开始）。
+            if (existing && !this.startedUserCorrelations.has(existing)) {
+                this.startedUserCorrelations.add(existing);
+                this.steers.discard(existing);
+                return { ...existing };
+            }
+            // ALS 已被发起本轮的消息使用或不存在：插入的消息在本轮边界开始，按内容取回自己的关联。
+            const steered = this.steers.take(message.content);
+            if (steered)
+                return steered;
+        }
+        if (existing)
+            return { ...existing };
+        const objectMessage = typeof message === "object" && message !== null ? message : null;
+        const known = objectMessage ? this.messageCorrelations.get(objectMessage) : undefined;
+        return known ? { ...known } : { origin: "unknown", delivery: "unknown" };
+    }
+    buildMarker(role, groupId, correlation) {
+        if (role === "user") {
+            const marker = {
+                version: 2, group_id: groupId, kind: "user",
+                origin: correlation.origin, delivery: correlation.delivery,
+            };
+            if (correlation.senderRef !== undefined)
+                marker.sender_ref = correlation.senderRef;
+            return MarkerSchemaV2.parse(marker);
+        }
+        return MarkerSchemaV2.parse({ version: 2, group_id: groupId, kind: role === "assistant" ? "assistant" : "tool" });
+    }
+    parseMarker(data) {
+        const parsed = MarkerSchemaV2.safeParse(data);
+        return parsed.success ? parsed.data : null;
+    }
+    correlationFromMarker(marker) {
+        if (marker.kind !== "user")
+            return { origin: "unknown", delivery: "unknown" };
+        return {
+            origin: marker.origin,
+            delivery: marker.delivery,
+            ...(marker.sender_ref ? { senderRef: marker.sender_ref } : {}),
+        };
+    }
+    roleForMarker(marker) {
+        if (marker.kind === "user")
+            return "user";
+        return marker.kind === "assistant" ? "assistant" : "toolResult";
+    }
+    /** recover 与发布门槛共用同一判定；只跨过透明 custom。 */
+    scanTargetAfterMarker(branch, markerIndex, role) {
+        for (let index = markerIndex + 1; index < branch.length; index += 1) {
+            const entry = branch[index];
+            if (entry.type === "custom" && entry.customType === TIMELINE_MARKER)
+                return { status: "orphaned" };
+            if (entry.type === "custom")
+                continue;
+            if (entry.type !== "message")
+                return { status: "orphaned" };
+            return this.messageRole(entry.message) === role ? { status: "matched", entry } : { status: "orphaned" };
+        }
+        // 已扫描到当前尾部：后续仍可能在 marker 后追加目标，不能视为遗弃。
+        return { status: "waiting" };
+    }
+    toTimelineEvent(entry, marker, correlation, sessionManager, association, attachmentMetadata) {
+        const message = this.asMessageRecord(entry.message);
+        if (!message)
+            return null;
+        const sessionId = sessionManager.getSessionId();
+        const timestamp = this.timestamp(entry.timestamp, message.timestamp);
+        const leafId = sessionManager.getLeafId() ?? null;
+        const base = { event_id: marker.event_id, session_id: sessionId, leaf_id: leafId, timestamp };
+        const groupId = marker.group_id;
+        if (!groupId)
+            return null;
+        if (message.role === "user") {
+            const senderRef = marker.kind === "user" && marker.sender_ref ? { sender_ref: marker.sender_ref } : {};
+            return TimelineEventSchema.parse({
+                ...base, group_id: groupId, kind: "user", message_id: marker.event_id,
+                blocks: this.clampBlocks(attachmentMetadata && attachmentMetadata.sender_ref === senderRef.sender_ref
+                    ? attachmentDisplayBlocks(attachmentMetadata) : userContentBlocks(message.content)),
+                origin: correlation.origin, delivery: correlation.delivery,
+                status: "committed", ...senderRef,
+            });
+        }
+        if (message.role === "assistant") {
+            if (message.stopReason === "error") {
+                return TimelineEventSchema.parse({
+                    ...base,
+                    group_id: groupId,
+                    kind: "provider_error",
+                    message: this.clampText(this.nonEmpty(message.errorMessage ?? this.textFromContent(message.content) ?? "Provider error")),
+                });
+            }
+            return TimelineEventSchema.parse({
+                ...base, group_id: groupId, kind: "assistant", blocks: this.clampBlocks(this.assistantBlocks(message.content)),
+                status: message.stopReason === "aborted" ? "interrupted" : "complete",
+            });
+        }
+        return toolTimelineEvent(base, groupId, message, association);
+    }
+    asMessageRecord(value) {
+        if (typeof value !== "object" || value === null)
+            return null;
+        const record = value;
+        const role = record.role;
+        if (role !== "user" && role !== "assistant" && role !== "toolResult")
+            return null;
+        return record;
+    }
+    messageRole(value) {
+        return this.asMessageRecord(value)?.role ?? null;
+    }
+    timestamp(entryTimestamp, messageTimestamp) {
+        const entryMs = Date.parse(entryTimestamp);
+        if (Number.isFinite(entryMs) && entryMs >= 0)
+            return entryMs;
+        if (typeof messageTimestamp === "number" && Number.isFinite(messageTimestamp) && messageTimestamp >= 0)
+            return messageTimestamp;
+        return Date.now();
+    }
+    /**
+     * 历史里可能存着超过协议上限的消息（例如整份日志、base64）。
+     * 校验失败会抛 ZodError 并终止进程，所以展示前按上限截断，而不是让整个会话无法打开。
+     */
+    clampBlocks(blocks) {
+        return blocks.map((block) => {
+            if (typeof block !== "object" || block === null || Array.isArray(block))
+                return block;
+            const record = block;
+            const text = record.text;
+            if (typeof text !== "string" || text.length <= MAX_TEXT_CHARS)
+                return block;
+            return { ...record, text: this.clampText(text) };
+        });
+    }
+    clampText(text) {
+        if (text.length <= MAX_TEXT_CHARS)
+            return text;
+        const marker = String.fromCharCode(10) + "…[已截断：原消息超过 1 MiB 上限]";
+        return text.slice(0, Math.max(0, MAX_TEXT_CHARS - marker.length)) + marker;
+    }
+    assistantBlocks(content) {
+        if (typeof content === "string")
+            return [{ type: "text", text: content }];
+        if (!Array.isArray(content))
+            return [];
+        return content.flatMap((part) => {
+            if (!part || typeof part !== "object")
+                return [];
+            const item = part;
+            if (item.type === "text" && typeof item.text === "string")
+                return [{ type: "text", text: item.text }];
+            if (item.type === "thinking" && typeof item.thinking === "string")
+                return [{ type: "thinking", text: item.thinking }];
+            return [];
+        });
+    }
+    textFromContent(content) {
+        if (typeof content === "string")
+            return content;
+        if (!Array.isArray(content))
+            return "";
+        return content.flatMap((part) => {
+            if (!part || typeof part !== "object")
+                return [];
+            const text = part.text;
+            return typeof text === "string" ? [text] : [];
+        }).join(" ");
+    }
+    nonEmpty(value) {
+        return value.trim() || "tool failed";
+    }
+}
+//# sourceMappingURL=runtime.js.map

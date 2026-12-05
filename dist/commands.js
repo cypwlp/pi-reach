@@ -1,0 +1,159 @@
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { canonicalizeEd25519PublicKey } from "./pairing/crypto.js";
+import { displayDeviceName, pairingDisplay } from "./pairing/display.js";
+import { clampPairTtlMs, qrSession, PAIRING_INVITE_TTL_MS } from "./pairing/qr.js";
+import { listPeers, removePeer } from "./pairing/storage.js";
+import { isValidRelayUrl, isWebSocketScheme, resolveRelayUrl, saveConfig } from "./config.js";
+function notify(ctx, text, kind = "info") {
+    try {
+        ctx.ui.notify(text, kind);
+    }
+    catch { /* headless or stale context */ }
+}
+async function pair(ctx, args, deps) {
+    const result = deps.state() === "idle" ? await deps.start(ctx) : await deps.waitForInitialRelay();
+    if (result === "cancelled") {
+        notify(ctx, `[pi-reach] Pair requires a Relay connection; current state: ${deps.relayStatus()}.`, "warning");
+        return;
+    }
+    const keypair = deps.keypair();
+    if (!keypair) {
+        notify(ctx, "[pi-reach] Pair requires an available device identity.", "warning");
+        return;
+    }
+    if (!deps.hasRelay()) {
+        notify(ctx, `[pi-reach] Pair requires a Relay connection; current state: ${deps.relayStatus()}.`, "warning");
+        return;
+    }
+    const ttl = /--ttl\s+(\d+)/.exec(args);
+    const ttlMs = ttl ? clampPairTtlMs(Number(ttl[1]) * 1_000) : PAIRING_INVITE_TTL_MS;
+    const invite = qrSession.issueCode(ttlMs);
+    if (!deps.publishPairingOffer(invite.code, invite.expiresAt)) {
+        qrSession.clear();
+        notify(ctx, `[pi-reach] Pair requires a Relay connection; current state: ${deps.relayStatus()}.`, "warning");
+        return;
+    }
+    pairingDisplay.show(ctx.ui, invite);
+    notify(ctx, `[pi-reach] Pairing code ready until ${new Date(invite.expiresAt).toLocaleTimeString()}.`);
+}
+async function listDevices(ctx, deps) {
+    const peers = await listPeers();
+    if (!peers.length) {
+        notify(ctx, "[pi-reach] No paired devices.");
+        return;
+    }
+    notify(ctx, `[pi-reach] Paired devices:\n${peers.map((peer) => `* ${peer.remote_epk.slice(0, 8)} - ${displayDeviceName(peer.name)}${deps.isOwnerActive(peer.remote_epk) ? " online" : ""}`).join("\n")}`);
+}
+async function revoke(args, ctx, deps) {
+    const shortId = args.trim();
+    if (!shortId) {
+        notify(ctx, "[pi-reach] Usage: /pi-reach revoke <shortid>", "warning");
+        return;
+    }
+    const matches = (await listPeers()).filter((peer) => peer.remote_epk.startsWith(shortId));
+    if (matches.length !== 1) {
+        notify(ctx, matches.length ? "[pi-reach] Ambiguous owner id." : "[pi-reach] No matching paired device.", "warning");
+        return;
+    }
+    const peer = matches[0];
+    await removePeer(peer.remote_epk);
+    let ownerId = peer.remote_epk;
+    try {
+        ownerId = canonicalizeEd25519PublicKey(peer.remote_epk, "Owner public key");
+    }
+    catch { /* retain cleanup for corrupt legacy records */ }
+    deps.closeOwner(ownerId, "peer_stop");
+    await deps.updateEndpoint();
+    notify(ctx, `[pi-reach] Revoked: ${displayDeviceName(peer.name)}`);
+}
+function status(ctx, deps) {
+    const url = deps.relayUrl() ?? resolveRelayUrl().url;
+    const identity = deps.endpointIdentity();
+    const detail = deps.state() === "idle"
+        ? "off"
+        : `${deps.relayStatus()}, endpoint=${identity.endpointId}, runtime=${identity.runtimeInstanceId}, owners=${deps.activeOwnerCount()}`;
+    notify(ctx, `[pi-reach] Relay ${detail} (${url})`);
+}
+function setRelay(value, ctx) {
+    const url = value.trim();
+    if (isWebSocketScheme(url)) {
+        notify(ctx, "[pi-reach] Use http:// or https://; it is converted internally.", "warning");
+        return;
+    }
+    if (!isValidRelayUrl(url)) {
+        notify(ctx, "[pi-reach] Invalid Relay URL.", "warning");
+        return;
+    }
+    saveConfig({ relay: url });
+    notify(ctx, `[pi-reach] Relay set to ${url}.`);
+}
+export function persistModelDefault(provider, modelId) {
+    try {
+        const path = join(process.cwd(), ".pi", "settings.json");
+        let config = {};
+        try {
+            config = JSON.parse(readFileSync(path, "utf8"));
+        }
+        catch { /* fresh file */ }
+        config.defaultProvider = provider;
+        config.defaultModel = modelId;
+        mkdirSync(dirname(path), { recursive: true });
+        writeFileSync(path, JSON.stringify(config, null, 2));
+    }
+    catch { /* a live model switch must not fail because persistence failed */ }
+}
+async function command(args, ctx, deps) {
+    deps.setCommandContext(ctx);
+    const [verb, ...rest] = args.trim().split(/\s+/);
+    const value = rest.join(" ");
+    try {
+        switch (verb || "start") {
+            case "start":
+                await deps.start(ctx);
+                return;
+            case "stop":
+                deps.stop();
+                notify(ctx, "[pi-reach] Stopped.");
+                return;
+            case "status":
+                status(ctx, deps);
+                return;
+            case "pair":
+                await pair(ctx, value, deps);
+                return;
+            case "devices":
+                await listDevices(ctx, deps);
+                return;
+            case "revoke":
+                await revoke(value, ctx, deps);
+                return;
+            case "set-relay":
+                setRelay(value, ctx);
+                return;
+            case "config":
+                notify(ctx, `[pi-reach] ${resolveRelayUrl().url}`);
+                return;
+            case "internal-session-new":
+                await deps.runInternalSessionNew(value, ctx);
+                return;
+            default:
+                await deps.start(ctx);
+                return;
+        }
+    }
+    catch (error) {
+        notify(ctx, `[pi-reach] ${verb} failed: ${String(error)}`, "error");
+    }
+}
+export function registerCommands(pi, deps) {
+    const handler = (args, ctx) => command(args, ctx, deps);
+    pi.registerCommand("pi-reach", { description: "Connect this Pi endpoint to Pi Reach", handler });
+    pi.registerCommand("pi-reach start", { description: "Connect this endpoint to Relay", handler: async (_, ctx) => handler("start", ctx) });
+    pi.registerCommand("pi-reach stop", { description: "Disconnect this endpoint", handler: async (_, ctx) => handler("stop", ctx) });
+    pi.registerCommand("pi-reach pair", { description: "Show an endpoint pairing QR", handler: async (args, ctx) => handler(`pair ${args}`, ctx) });
+    pi.registerCommand("pi-reach devices", { description: "List locally paired Owners", handler: async (_, ctx) => handler("devices", ctx) });
+    pi.registerCommand("pi-reach revoke", { description: "Revoke a locally paired Owner", handler: async (args, ctx) => handler(`revoke ${args}`, ctx) });
+    pi.registerCommand("pi-reach set-relay", { description: "Set Relay URL", handler: async (args, ctx) => handler(`set-relay ${args}`, ctx) });
+}
+//# sourceMappingURL=commands.js.map
