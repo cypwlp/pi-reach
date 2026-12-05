@@ -1,0 +1,6 @@
+{
+  "relayBase": "https://pr-relay.cypilu.cloud:8443",
+  "tokenFile": "D:/AIChat/pin-supervisor/token.txt",
+  "nodePath": "D:/Node.js/node.exe",
+  "launcherPath": "D:/Pi/agent/bin/pi-launcher.js"
+}

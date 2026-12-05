@@ -52,3 +52,11 @@ openspec
 /.claude/*
 !/.claude/skills/
 !/.claude/skills/**
+
+# 自架部署的機密
+relay.env
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+data/.dashboard-key
+tools/pin-supervisor/token.txt

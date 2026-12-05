@@ -1,0 +1,9 @@
+# 疊加在官方 docker-compose.yml 之上，不改原檔（Compose 會自動合併）
+# 更新 relay 版本時只要改 image 標籤，再 docker compose up -d relay
+services:
+  relay:
+    image: pi-reach-relay:own-v1   # 由 deploy/scripts/deploy.sh build 出來的本地映像
+    env_file:
+      - ./relay.env
+    volumes:
+      - /root/pi-reach/data:/data

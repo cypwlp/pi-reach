@@ -1,0 +1,98 @@
+# Pi Reach PWA 站點（模板）
+# 由 deploy/scripts/install-nginx.sh 渲染：把 __ADMIN_TOKEN__ / __DASHBOARD_KEY__ 換成實際值
+#
+# 設計要點：
+# - 443 一律 301 到 8443（大陸未備案網域會被擋 443，8443 可通）
+# - /api/auth/ 與 /login、/q 不要求 cookie（否則無法登入）
+# - /sessions 與 /api/ 需要登入 cookie 或舊的儀表板 key
+# - relay 的 admin token 由 nginx 注入，前端永遠拿不到
+
+server {
+    listen 80;
+    listen [::]:80;
+    server_name pr.cypilu.cloud;
+    return 301 https://$host$request_uri;
+}
+
+server {
+    listen 443 ssl http2;
+    listen [::]:443 ssl http2;
+    server_name pr.cypilu.cloud;
+
+    ssl_certificate     /etc/nginx/ssl/pr.cypilu.cloud.fullchain;
+    ssl_certificate_key /etc/nginx/ssl/pr.cypilu.cloud.key;
+    ssl_protocols TLSv1.2 TLSv1.3;
+
+    return 301 https://$host:8443$request_uri;
+}
+
+server {
+    listen 8443 ssl http2;
+    listen [::]:8443 ssl http2;
+    server_name pr.cypilu.cloud;
+
+    ssl_certificate     /etc/nginx/ssl/pr.cypilu.cloud.fullchain;
+    ssl_certificate_key /etc/nginx/ssl/pr.cypilu.cloud.key;
+    ssl_protocols TLSv1.2 TLSv1.3;
+    ssl_session_cache   shared:PIREACH:10m;
+    ssl_session_timeout 1d;
+
+    client_max_body_size 100m;
+
+    location = /login {
+        add_header Cache-Control "no-store, no-cache, must-revalidate" always;
+        proxy_pass http://127.0.0.1:3000;
+        proxy_set_header Host $host;
+    }
+
+    location = /q {
+        add_header Cache-Control "no-store, no-cache, must-revalidate" always;
+        proxy_pass http://127.0.0.1:3000;
+        proxy_set_header Host $host;
+    }
+
+    location = /quick {
+        add_header Cache-Control "no-store, no-cache, must-revalidate" always;
+        proxy_pass http://127.0.0.1:3000;
+        proxy_set_header Host $host;
+    }
+
+    # 登入相關 API 不要求 cookie
+    location /api/auth/ {
+        proxy_pass http://127.0.0.1:3000;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+    }
+
+    location = /sessions {
+        if ($cookie_pi_auth != "") { set $ok 1; }
+        if ($cookie_pr = "__DASHBOARD_KEY__") { set $ok 1; }
+        if ($ok != 1) { return 302 /login; }
+        proxy_pass http://127.0.0.1:3000;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+    }
+
+    location /api/ {
+        if ($cookie_pi_auth != "") { set $ok 1; }
+        if ($cookie_pr = "__DASHBOARD_KEY__") { set $ok 1; }
+        if ($ok != 1) { return 401; }
+        proxy_pass http://127.0.0.1:3000;
+        proxy_set_header Host $host;
+        proxy_set_header Authorization "Bearer __ADMIN_TOKEN__";
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_read_timeout 60s;
+    }
+
+    location / {
+        proxy_pass http://127.0.0.1:3001;
+        proxy_http_version 1.1;
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection "upgrade";
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+    }
+}
